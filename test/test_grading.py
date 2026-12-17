@@ -129,13 +129,14 @@ class TestExamGrader(Workspace):
         out = self.Exam("roster.csv", "exam-keys.csv", "exam-answers.csv",
                         "results.csv").stdout
         self.assertIn("BLANK OR MULTIPLE-MARK ANSWERS", out)
-        self.assertIn("Beta Bob 100000002 Question1.3 marked AB key ab"
+        self.assertIn("Beta Bob 100000002 Question1.3 (problem 3) marked AB key ab"
                       " (the correct answer is among the marks)", out)
-        self.assertIn("Beta Bob 100000002 Question1.4 marked blank key D", out)
-        self.assertIn("Epsilon Eve 100000005 Question1.2 marked ABC key BC"
+        self.assertIn("Beta Bob 100000002 Question1.4 (problem 4) marked blank key D", out)
+        self.assertIn("Epsilon Eve 100000005 Question1.2 (problem 2) marked ABC key BC"
                       " (the correct answer is among the marks)", out)
-        self.assertIn("Sheets with problems 2 questions with problems 3"
-                      " multiple marks that include the key 2", out)
+        self.assertIn("Students with a blank or multiple-mark answer: 2", out)
+        self.assertIn("Flagged answers in total:                     3", out)
+        self.assertIn("Of which multiple marks containing the key:   2", out)
 
     def test_unknown_student_id_stops(self):
         with open(self.File("exam-answers.csv"), "a") as f:

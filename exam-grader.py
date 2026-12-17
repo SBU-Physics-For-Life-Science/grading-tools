@@ -86,6 +86,8 @@ class ExamKey:
                     # The lists end with ";" so drop the empty last item.
                     out["Answers"] = [a for a in v["Answers"].split(';') if a]
                     out["QuestionNames"] = [q for q in v["QuestionNames"].split(';') if q]
+                    # Name of the printed copy, when the key has it.
+                    out["Basename"] = (v.get("Basename") or "").strip()
                     print("KEYS ", out["LASTNAME"], out["FIRSTNAME"], out["SID"])
                     count = count + 1
                     self.student.append(out)
@@ -170,7 +172,10 @@ def ScoreExam(key,answers,summary):
     if answers is None: return 0, results, problems
     summary["TOTAL"] = summary["TOTAL"] + 1
     score = 0
-    for zz in zip(key["Answers"],answers["Answers"],key["QuestionNames"]):
+    # The position counts from 1 in the order of the key, which is the
+    # order of the problems on the student's personalized exam.
+    for position, zz in enumerate(zip(key["Answers"],answers["Answers"],
+                                      key["QuestionNames"]), start=1):
         answer = zz[1].replace(" ","").upper()
         expected = zz[0].replace(" ","")
         question = CanonicalQuestionName(zz[2])
@@ -188,10 +193,10 @@ def ScoreExam(key,answers,summary):
             if all(e in answer for e in expected.upper()): correct = True
             marksAllowed = len(expected)
         if answer == "":
-            problems.append((question, "blank", expected))
+            problems.append((position, question, "blank", expected))
         elif len(answer) > marksAllowed:
             # Too many marks: no point, flag it for the professor.
-            problems.append((question, answer, expected))
+            problems.append((position, question, answer, expected))
             correct = False
         if correct:
             score = score + 1
@@ -297,9 +302,10 @@ for student, entry in zip(roster.student,roster.roster):
                                 student["FIRSTNAME"])
     score, results, problems = ScoreExam(key,answer,summary)
     scores.append(score)
-    for question, marked, expected in problems:
+    for position, question, marked, expected in problems:
         sheetProblems.append((student["LASTNAME"], student["FIRSTNAME"],
-                              student["SID"], question, marked, expected))
+                              student["SID"], key["Basename"], position,
+                              question, marked, expected))
     if options.byProblem:
         # One 0/1 column per problem and the total in a "Score" column.
         for question, result in results.items():
@@ -325,10 +331,17 @@ print("   Total students taking exam", total)
 # Report the answer sheets with blank or multiple-mark questions.  A
 # multiple mark gets no point from this script; the report says whether
 # the key is among the marks so the professor can decide what to do.
+# Since the problems are shuffled in every copy, each line gives the
+# question name from the exam source and, in parentheses, the problem
+# number on that student's exam and the name of the printed copy.
 if sheetProblems:
     print("BLANK OR MULTIPLE-MARK ANSWERS (no point given, decide by hand)")
     withKey = 0
-    for lastname, firstname, sid, question, marked, expected in sheetProblems:
+    for (lastname, firstname, sid, basename, position,
+         question, marked, expected) in sheetProblems:
+        where = "(problem %d" % position
+        if basename: where = where + " of " + basename
+        where = where + ")"
         note = ""
         if marked != "blank":
             if expected == expected.lower():
@@ -340,7 +353,7 @@ if sheetProblems:
                 withKey = withKey + 1
             else:
                 note = " (none of the marks is correct)"
-        print("   ", lastname, firstname, sid, question,
+        print("   ", lastname, firstname, sid, question, where,
               "marked", marked, "key", expected + note)
     print("   Students with a blank or multiple-mark answer:",
           len({p[2] for p in sheetProblems}))
