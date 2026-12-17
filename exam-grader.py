@@ -342,10 +342,11 @@ if sheetProblems:
                 note = " (none of the marks is correct)"
         print("   ", lastname, firstname, sid, question,
               "marked", marked, "key", expected + note)
-    print("   Sheets with problems",
-          len({(p[2]) for p in sheetProblems}),
-          "questions with problems", len(sheetProblems),
-          "multiple marks that include the key", withKey)
+    print("   Students with a blank or multiple-mark answer:",
+          len({p[2] for p in sheetProblems}))
+    print("   Flagged answers in total:                    ",
+          len(sheetProblems))
+    print("   Of which multiple marks containing the key:  ", withKey)
 
 if options.byProblem:
     # Columns: the roster columns (minus identifier aliases, blank columns
