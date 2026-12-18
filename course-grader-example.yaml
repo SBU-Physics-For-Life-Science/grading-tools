@@ -14,12 +14,13 @@ roster: phy122-2026_roster.csv
 #   total.png, <category>.png   histograms, a panel for all the
 #                               students and one per section
 #                               ("plot_categories: false" writes only
-#                               the totals)
-#   total-cumulative.png        fraction of the students above each
+#                               the totals); one bar per point for an
+#                               exam, bins of 5% for the others
+#   total-cumulative.png        fraction of the students below each
 #                               total, with the letter bounds
-#   lettergrades.png            fraction of A, B, C, D, F (the +/-
-#                               folded in), all students and each
-#                               section side by side
+#   lettergrades-counts.png     number of students with every letter
+#                               (A, A−, B+, ...), a panel for all the
+#                               students and one per section
 #   <category>-items.png        mean score of every item (homework,
 #                               clicker question, ...)
 #   scatter-<x>-<y>.png         one category against another, a point
@@ -30,6 +31,23 @@ output: phy122-2026-grades.csv
 plots: phy122-2026-plots
 plot_prefix: phy122-2026_
 scatter: [[homework, final], [clickers, final], [midterm1, final]]
+
+# "brightspace" is one more file with the same grades, in the layout
+# that the gradebook of Brightspace imports (the one of its exports):
+#   Last Name, First Name, OrgDefinedId, a column per grade item,
+#   End-of-Line Indicator with "#" on every row
+# The grade items are the categories under their "title", then "Total"
+# and "Letter".  Their columns are named
+#   Midterm 1 Points Grade <Numeric MaxPoints:12>   an exam, in points
+#   Homework Points Grade <Numeric MaxPoints:100>   the others, in percent
+#   Total Points Grade <Numeric MaxPoints:100>
+#   Letter Text Grade                               A, A-, B+, ...
+# The cell of a category excluded for a student is empty.  A total
+# above 100 (extra credit) is written as 100 in this file only, and
+# the printout lists the students concerned.  An item with the same
+# name in Brightspace receives the grades, and the import can create
+# the others.  Leave the line out for no such file.
+brightspace: phy122-2026-grades-brightspace.csv
 
 # The printout ends with the students that a bump of this many points
 # would move to a higher letter (0 to leave it out).
@@ -46,6 +64,10 @@ round_digits: 0
 #                 add up to 100
 #   extra_credit  true for a bonus category: its weight is added on top
 #                 of the 100% and never receives a redistributed weight
+#   exam          true for an exam.  Its histogram has one bar per
+#                 point, and the printout lists the students with a
+#                 zero in an exam apart from those with a zero in the
+#                 other categories (the assignments)
 #   file          the CSV with the scores; the header row is found
 #                 automatically, so the lines Pearson or the scanning
 #                 centre write above it need not be removed.  That
@@ -90,22 +112,26 @@ round_digits: 0
 #                 more, with their total and letter.  An empty cell is
 #                 no missed item; a cell that is not a number stops the
 #                 run with an error
-#   title         a longer name, for the printout
+#   title         a longer name, for the figures; it is also the name
+#                 of the grade item in the file for Brightspace
 categories:
   midterm1:
     title: Midterm 1
+    exam: true
     weight: 16
     file: midterm1-results.csv       # from exam-grader.py
     column: Score
     max: 12
   midterm2:
     title: Midterm 2
+    exam: true
     weight: 16
     file: midterm2-results.csv      # from exam-grader.py
     column: Score
     max: 12
   final:
     title: Final
+    exam: true
     weight: 20
     file: final-results.csv        # from exam-grader.py
     column: Score

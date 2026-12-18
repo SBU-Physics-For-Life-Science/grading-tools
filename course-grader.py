@@ -477,17 +477,17 @@ class ScoreTable:
     def Unused(self, usedKeys):
         # Rows of the file that belong to nobody on the roster: none of
         # their keys was matched, in this table or in another table
-        # reading the same file for another section.
+        # reading the same file for another section.  Each is given as
+        # (last name, first name, id), with "" for what the file does
+        # not identify the students by.
         out = list()
         for row in self.rows:
             keys = row["_keys"]
             if row["_used"] or any(k in usedKeys for k in keys.values()):
                 continue
-            label = keys.get("sid") or ""
-            name = keys.get("name") or keys.get("email")
-            if name and name != ("", ""):
-                label = (label + " " + name[0].title() + " " + name[1].title()).strip()
-            if label: out.append(label)
+            name = keys.get("name") or keys.get("email") or ("", "")
+            entry = (name[0].title(), name[1].title(), keys.get("sid") or "")
+            if any(entry): out.append(entry)
         return out
 
 ###########################################################
@@ -553,6 +553,10 @@ for name, spec in config["categories"].items():
     spec.setdefault("weight", 0)
     spec.setdefault("title", name)
     spec.setdefault("extra_credit", False)
+    spec.setdefault("exam", False)
+    if not isinstance(spec["exam"], bool):
+        raise RuntimeError("'exam' of %s must be true or false, not %r"
+                           % (name, spec["exam"]))
     spec.setdefault("drop_lowest", 0)
     spec.setdefault("missing_item", "zero")
     spec.setdefault("missing_student", "zero")
@@ -587,6 +591,7 @@ def SpecFor(name, student):
 weights = {c: float(config["categories"][c]["weight"]) for c in categories}
 regular = [c for c in categories if not config["categories"][c]["extra_credit"]]
 bonus = [c for c in categories if config["categories"][c]["extra_credit"]]
+exams = [c for c in categories if config["categories"][c]["exam"]]
 print("Weights: %s = %g%%, extra credit: %s = %g%%" % (
     ", ".join("%s %g" % (c, weights[c]) for c in regular),
     sum(weights[c] for c in regular),
@@ -595,6 +600,37 @@ print("Weights: %s = %g%%, extra credit: %s = %g%%" % (
 if abs(sum(weights[c] for c in regular) - 100) > 0.01:
     Warn("The regular weights add up to %g, not 100"
          % sum(weights[c] for c in regular))
+
+def ExamPoints(c):
+    # The maximum, in points, of a category marked as an exam
+    # ("exam: true") that is a single column worth a whole number of
+    # points.  None for the other categories.  Such an exam has a
+    # histogram with one bar per point and is given in points in the
+    # file for Brightspace.
+    if c not in exams: return None
+    maxima = set()
+    for sp, table in tables[c].values():
+        if len(table.items) != 1: return None
+        maxima.add(table.items[0][1])
+    maximum = maxima.pop() if len(maxima) == 1 else 0
+    if maximum < 1 or maximum != int(maximum): return None
+    return int(maximum)
+
+# The file for Brightspace has a grade item per category, named by its
+# title, and the items "Total" and "Letter".  Two columns with the same
+# name would be one item there, so every item needs its own name.
+brightspace = config.get("brightspace")
+def ItemName(c):
+    return str(config["categories"][c]["title"]).strip()
+if brightspace:
+    items = [ItemName(c) for c in categories] + ["Total", "Letter"]
+    for name in items:
+        if items.count(name) > 1:
+            raise RuntimeError(
+                "The file for Brightspace would have %d grade items named"
+                " '%s': give every category its own 'title' ('Total' and"
+                " 'Letter' are the items of the total and of the letter)"
+                % (items.count(name), name))
 
 # The exceptions, keyed by student id.
 exceptions = dict()
@@ -710,7 +746,38 @@ for student in roster.student:
                     "notes": notes, "excluded": excluded, "missed": missed,
                     "forced": forcedLetter is not None})
 
-# Report what did not match.
+# The section of a roster student and the way its number is printed
+# ("01").
+def Section(student):
+    section = str(student["row"].get(sectionColumn, "")).strip()
+    if section.endswith(".0"): section = section[:-2]
+    return section
+def SectionNumber(section):
+    return "%02d" % int(section) if section.isdigit() else section
+
+# Every list of students in the printout is a table.  Its first row
+# names the columns, which always start with the last name, the first
+# name, the id and the section.  What is not known is given as "NA":
+# the id in a file that has only names, the section of somebody who is
+# not on the roster, ...  The columns whose index is in "right" hold
+# numbers and are aligned to the right.
+STUDENT_COLUMNS = ["Last Name", "First Name", "ID", "Section"]
+def StudentCells(student):
+    return [student["LASTNAME"], student["FIRSTNAME"], student["SID"],
+            SectionNumber(Section(student))]
+def PrintTable(columns, rows, indent="   ", right=()):
+    if not rows: return
+    table = [list(columns)] + [
+        [("" if v is None else str(v)).strip() or "NA" for v in row]
+        for row in rows]
+    widths = [max(len(row[i]) for row in table) for i in range(len(columns))]
+    for row in table:
+        cells = [v.rjust(w) if i in right else v.ljust(w)
+                 for i, (v, w) in enumerate(zip(row, widths))]
+        print((indent + "  ".join(cells)).rstrip())
+
+# Report what did not match: the roster students who are not in a file
+# and the rows of a file that belong to nobody on the roster.
 for c in categories:
     missing = [r["student"] for r in results
                if SpecFor(c, r["student"])[1].Lookup(r["student"]) is None]
@@ -718,8 +785,8 @@ for c in categories:
         print("%s: %d roster student%s not in the file (scored 0 unless"
               " missing_student is 'ignore'):" % (
                   c, len(missing), "" if len(missing) == 1 else "s"))
-        for s in missing:
-            print("    ", s["SID"], s["LASTNAME"], s["FIRSTNAME"])
+        PrintTable(STUDENT_COLUMNS, [StudentCells(s) for s in missing],
+                   indent="     ")
     usedKeys = set()
     for sp, table in tables[c].values(): usedKeys |= table.UsedKeys()
     seen = set()
@@ -730,13 +797,11 @@ for c in categories:
             print("%s: %d row%s of %s match nobody on the roster:" % (
                 c, len(unused), "" if len(unused) == 1 else "s",
                 os.path.basename(sp["file"])))
-            for u in unused: print("    ", u)
+            PrintTable(STUDENT_COLUMNS,
+                       [[last, first, sid, ""] for last, first, sid in unused],
+                       indent="     ")
 
 # The groups of students: everybody, then every section of the roster.
-def Section(student):
-    section = str(student["row"].get(sectionColumn, "")).strip()
-    if section.endswith(".0"): section = section[:-2]
-    return section
 def SectionLabel(section):
     return "Section %02d" % int(section) if section.isdigit() else \
            "Section " + section
@@ -775,33 +840,44 @@ if exceptions:
     print("   %d student%s with exceptions" % (
         len(exceptions), "" if len(exceptions) == 1 else "s"))
 
-# The lists that end the printout have one line per student.  It starts
-# with the name, the id, the number of the section when the roster has
-# several ("01"), the total and the letter.
-sectionTags = dict()
-if len(sections) > 1:
-    sectionTags = {s: "%02d" % int(s) if s.isdigit() else s for s in sections}
-    width = max(len(tag) for tag in sectionTags.values())
-    sectionTags = {s: " %-*s " % (width, tag) for s, tag in sectionTags.items()}
-def StudentLine(r):
-    s = r["student"]
-    return "   %-28s %-10s%s total %6.2f  %-2s" % (
-        "%s %s" % (s["LASTNAME"], s["FIRSTNAME"]), s["SID"],
-        sectionTags.get(Section(s), ""), r["total"], r["letter"])
+# The lists that end the printout have one row per student.  It starts
+# with the last name, the first name, the id, the section, the total
+# and the letter.
+LIST_COLUMNS = STUDENT_COLUMNS + ["Total", "Letter"]
+def ListCells(r):
+    return StudentCells(r["student"]) + ["%.2f" % r["total"], r["letter"]]
 
 # The students with a score of zero in a category that counts for them
 # and no exception: a missed exam, a lab never done, ...  They are to
 # be looked at before the grades are final.  Extra credit is left out:
-# a zero there is nothing to look at.
+# a zero there is nothing to look at.  When some categories are marked
+# as exams ("exam: true") there are three lists, with every student in
+# one of them: a zero in exams only, in the other categories (the
+# assignments) only, in both.
 zeros = list()
 for r in results:
     if r["student"]["SID"] in exceptions: continue
     which = [c for c in regular
              if r["scores"][c] == 0 and c not in r["excluded"]]
     if which: zeros.append((which, r))
-print("STUDENTS WITH A SCORE OF ZERO AND NO EXCEPTION: %d" % len(zeros))
-for which, r in sorted(zeros, key=lambda x: -x[1]["total"]):
-    print("%s  %s" % (StudentLine(r), ", ".join(which)))
+zeros.sort(key=lambda x: -x[1]["total"])
+def ZeroList(where, rows):
+    print("STUDENTS WITH A SCORE OF ZERO %sAND NO EXCEPTION: %d"
+          % (where, len(rows)))
+    PrintTable(LIST_COLUMNS + ["Zero In"],
+               [ListCells(r) + [", ".join(which)] for which, r in rows],
+               right=[4])
+if any(c in exams for c in regular) and any(c not in exams for c in regular):
+    inExam = [any(c in exams for c in which) for which, r in zeros]
+    inOther = [any(c not in exams for c in which) for which, r in zeros]
+    ZeroList("IN EXAMS ONLY ", [z for z, e, o in zip(zeros, inExam, inOther)
+                                if e and not o])
+    ZeroList("IN ASSIGNMENTS ONLY ",
+             [z for z, e, o in zip(zeros, inExam, inOther) if o and not e])
+    ZeroList("IN BOTH EXAMS AND ASSIGNMENTS ",
+             [z for z, e, o in zip(zeros, inExam, inOther) if e and o])
+else:
+    ZeroList("", zeros)
 
 # The students who missed many labs (or other items).  A category can
 # name, with "missed_column", a column of its file that holds the number
@@ -817,10 +893,11 @@ for r in results:
 for (column, minimum), rows in missedLists.items():
     print("STUDENTS WITH %g OR MORE %s: %d"
           % (minimum, column.upper(), len(rows)))
-    for count, r in sorted(rows, key=lambda x: -x[1]["total"]):
-        print("%s  missed %g%s" % (
-            StudentLine(r), count,
-            "  (exception)" if r["student"]["SID"] in exceptions else ""))
+    PrintTable(LIST_COLUMNS + [column, "Exception"],
+               [ListCells(r) + ["%g" % count, "yes" if r["student"]["SID"]
+                                in exceptions else "no"]
+                for count, r in sorted(rows, key=lambda x: -x[1]["total"])],
+               right=[4, 6])
 
 # The students that a small bump would move to a higher letter.
 nearBound = float(config.get("near_bound", 0.5))
@@ -835,9 +912,26 @@ if letters and nearBound > 0:
         if scale: threshold -= 0.5/scale
         near.append((higher, threshold - r["total"], r))
     print("STUDENTS WITHIN %g OF A HIGHER LETTER: %d" % (nearBound, len(near)))
-    for higher, needed, r in sorted(near, key=lambda x: -x[2]["total"]):
-        print("%s -> %-2s needs +%.2f" % (
-            StudentLine(r), higher, max(needed, 0.0)))
+    near.sort(key=lambda x: -x[2]["total"])
+    PrintTable(LIST_COLUMNS + ["Higher Letter", "Points Needed"],
+               [ListCells(r) + [higher, "%.2f" % max(needed, 0.0)]
+                for higher, needed, r in near],
+               right=[4, 7])
+
+# The students whose total is above the maximum of the item "Total" of
+# the file for Brightspace, which extra credit allows.  That file gives
+# them the maximum, 100 when the regular weights add up to 100, and
+# they are listed here; the results file keeps their full total.
+def Cents(value):
+    # A total as it is written, with two decimals.
+    return float("%.2f" % value)
+if brightspace:
+    totalMax = sum(weights[c] for c in regular)
+    capped = [r for r in results if Cents(r["total"]) > totalMax]
+    print("STUDENTS WITH A TOTAL ABOVE %g, WRITTEN AS %g FOR BRIGHTSPACE: %d"
+          % (totalMax, totalMax, len(capped)))
+    capped.sort(key=lambda r: -r["total"])
+    PrintTable(LIST_COLUMNS, [ListCells(r) for r in capped], right=[4])
 
 # Detailed breakdown for the requested students.
 for who in options.students:
@@ -846,7 +940,7 @@ for who in options.students:
         Warn("No student", who); continue
     r = [r for r in results if r["student"] is student][0]
     print("=" * 70)
-    print("%s %s  id %s" % (student["LASTNAME"], student["FIRSTNAME"], student["SID"]))
+    PrintTable(STUDENT_COLUMNS, [StudentCells(student)], indent="")
     for note in r["notes"]: print("   note:", note)
     for c in categories:
         print("   %-12s score %6.2f%%  weight %5.2f%%  contributes %6.2f%s" % (
@@ -889,6 +983,48 @@ if output:
             writer.writerow(row)
     print("Results written to", Path(output))
 
+# The file for Brightspace: the same grades in the layout that the
+# import of its gradebook reads, which is the one of its exports.
+# After the names and the id there is a column per grade item and, at
+# the end, a column with "#" on every row.  A column is named by its
+# item, followed by "Points Grade <Numeric MaxPoints:12>" for a number
+# and by "Text Grade" for a text.  An exam is given in points, as it
+# is entered there, and any other category in percent.  The cell of a
+# category that is excluded for the student is left empty, so that the
+# import leaves that grade alone.  The minus of a letter is written as
+# a hyphen ("A-"), to keep what is imported in plain characters.  A
+# total above the maximum of its item is written as that maximum, for
+# the students listed in the printout.
+if brightspace:
+    def Number(value):
+        # At most two decimals: 8, 97.1, 88.83.
+        return ("%.2f" % value).rstrip("0").rstrip(".")
+    examPoints = {c: ExamPoints(c) for c in categories}
+    def Grade(r, c):
+        # The cell of a category: the points of an exam, or the score
+        # in percent exactly as it is written in the results file.
+        if c in r["excluded"]: return ""
+        if examPoints[c]:
+            return Number(r["scores"][c]*examPoints[c]/100.0)
+        return Number(r["scores"][c])
+    header = ["Last Name", "First Name", "OrgDefinedId"]
+    for c in categories:
+        header.append("%s Points Grade <Numeric MaxPoints:%d>"
+                      % (ItemName(c), examPoints[c] or 100))
+    header += ["Total Points Grade <Numeric MaxPoints:%g>" % totalMax,
+               "Letter Text Grade", "End-of-Line Indicator"]
+    with io.open(Path(brightspace), "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        for r in results:
+            s = r["student"]
+            row = [s["LASTNAME"], s["FIRSTNAME"], s["SID"]]
+            row += [Grade(r, c) for c in categories]
+            row += [Number(min(Cents(r["total"]), totalMax)),
+                    r["letter"].replace("\u2212", "-"), "#"]
+            writer.writerow(row)
+    print("Brightspace file written to", Path(brightspace))
+
 # Histograms of the totals and of every category: one figure each,
 # with a panel for all the students and one per section.
 plots = config.get("plots")
@@ -919,85 +1055,117 @@ if plots:
                 ax.text(bound, ax.get_ylim()[1]*0.98, " " + letter,
                         color=muted, fontsize=7, va="top")
 
-    def Histogram(panels, title, xlabel, path, bounds=()):
-        # panels: [(label, values)].  Scores of 0 are left out.
+    def Histogram(panels, title, xlabel, path, bounds=(), points=None):
+        # panels: [(label, values)].  Scores of 0 are left out.  The
+        # bins are 5 wide.  With "points", the maximum of an exam, the
+        # scores in percent are turned back into points and there is
+        # one bar per point, as in the plot of exam-grader.py: bins of
+        # 5% would leave holes, since an exam of 12 points has no score
+        # between 10% and 15%.
         panels = [(label, [v for v in values if v > 0]) for label, values in panels]
-        top = max([100] + [v for label, values in panels for v in values])
-        top = 5*int(-(-top//5))             # the last bin includes its right edge
-        bins = range(0, top + 1, 5)
+        if points:
+            panels = [(label, [v*points/100.0 for v in values])
+                      for label, values in panels]
+            top = max([points] + [int(round(v)) for label, values in panels
+                                  for v in values])
+        else:
+            top = max([100] + [v for label, values in panels for v in values])
+            top = 5*int(-(-top//5))     # the last bin includes its right edge
+            bins = range(0, top + 1, 5)
         fig, axes = plt.subplots(len(panels), 1, sharex=True, dpi=150,
                                  figsize=(8, 1.2 + 2.2*len(panels)))
         if len(panels) == 1: axes = [axes]
         fig.patch.set_facecolor(surface)
         for ax, (label, values) in zip(axes, panels):
             Frame(ax)
-            ax.hist(values, bins=bins, color=blue, rwidth=0.9, zorder=2)
             mean = Mean(values)
+            note = "%s: n = %d, mean = %.1f" % (label, len(values), mean)
+            if points:
+                marks = range(1, top + 1)
+                nearest = [max(1, int(round(v))) for v in values]
+                counts = [nearest.count(k) for k in marks]
+                ax.bar(marks, counts, width=0.8, color=blue, zorder=2)
+                note = "%s: n = %d, mean = %.2f (%.1f%%)" % (
+                    label, len(values), mean, 100.0*mean/points)
+            else:
+                counts = ax.hist(values, bins=bins, color=blue, rwidth=0.9,
+                                 zorder=2)[0]
+            # Room above the tallest bar for the legend; whole students
+            # on the axis.
+            ax.set_ylim(0, 1.25*max([1] + list(counts)))
+            ax.yaxis.set_major_locator(plt.MaxNLocator(nbins=6, integer=True))
             ax.axvline(mean, color=ink, linestyle="--", linewidth=1.5, zorder=3,
-                       label="%s: n = %d, mean = %.1f" % (label, len(values), mean))
+                       label=note)
             LetterLines(ax, bounds, top)
             ax.set_ylabel("Number of students", color=ink)
             ax.legend(frameon=False, loc="upper left", labelcolor=ink)
+        if points:
+            axes[-1].set_xlim(0.4, top + 0.6)
+            axes[-1].set_xticks(range(1, top + 1) if top <= 25
+                                else range(5, top + 1, 5))
         axes[0].set_title(title, color=ink, loc="left")
         axes[-1].set_xlabel(xlabel, color=ink)
         fig.tight_layout(); fig.savefig(path, facecolor=surface); plt.close(fig)
 
     def Cumulative(panels, title, xlabel, path, bounds=()):
-        # The fraction of the students with at least a given total, one
-        # curve per group.  Scores of 0 are left out.
+        # The fraction of the students below a given total, one curve
+        # per group: it starts at 0 and rises to 100%, so that at the
+        # bound of a letter it gives the students with a lower letter.
+        # Scores of 0 are left out.
         fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
         fig.patch.set_facecolor(surface); Frame(ax)
         top = 100
+        curves = list()
         for i, (label, values) in enumerate(panels):
             values = sorted(v for v in values if v > 0)
             if not values: continue
             top = max(top, values[-1])
+            curves.append((i, label, values))
+        top = 5*int(-(-top//5))
+        for i, label, values in curves:
             n = len(values)
-            x = [0] + values + [values[-1]]
-            y = [100.0] + [100.0*(n - k)/n for k in range(n)] + [0.0]
+            x = [0] + values + [top]
+            y = [0.0] + [100.0*(k + 1)/n for k in range(n)] + [100.0]
             ax.plot(x, y, drawstyle="steps-post", linewidth=2, zorder=3,
                     color=ink if i == 0 else series[(i - 1) % len(series)],
                     label="%s (n = %d)" % (label, n))
-        top = 5*int(-(-top//5))
         ax.set_xlim(0, top); ax.set_ylim(0, 100)
         LetterLines(ax, bounds, top)
         ax.set_xlabel(xlabel, color=ink)
-        ax.set_ylabel("Students with at least this total (%)", color=ink)
+        ax.set_ylabel("Students below this total (%)", color=ink)
         ax.set_title(title, color=ink, loc="left")
-        ax.legend(frameon=False, loc="lower left", labelcolor=ink)
+        ax.legend(frameon=False, loc="lower right", labelcolor=ink)
         fig.tight_layout(); fig.savefig(path, facecolor=surface); plt.close(fig)
 
-    def LetterFractions(path):
-        # The fraction of every group with each letter, the +/- folded
-        # into the plain letter: grouped bars, one colour per group.
-        order = list()
-        for l, b in letters:
-            base = l[0] if l[0] in "ABCDF" else l
-            if base not in order: order.append(base)
-        for label, g in groups:
-            for r in g:
-                base = r["letter"][0] if r["letter"][:1] in "ABCDF" else r["letter"]
-                if base not in order: order.append(base)
-        fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
-        fig.patch.set_facecolor(surface); Frame(ax)
-        width = 0.8/len(groups)
-        for i, (label, g) in enumerate(groups):
-            counts = dict()
-            for r in g:
-                base = r["letter"][0] if r["letter"][:1] in "ABCDF" else r["letter"]
-                counts[base] = counts.get(base, 0) + 1
-            fractions = [100.0*counts.get(l, 0)/len(g) if g else 0 for l in order]
-            xs = [k + (i - (len(groups) - 1)/2.0)*width for k in range(len(order))]
-            ax.bar(xs, fractions, width=width*0.92, zorder=2,
-                   color=series[i % len(series)], label="%s (n = %d)" % (label, len(g)))
-            for x, f in zip(xs, fractions):
-                if f > 0:
-                    ax.text(x, f + 0.5, "%.0f" % f, ha="center", va="bottom",
-                            fontsize=7, color=muted)
-        ax.set_xticks(range(len(order))); ax.set_xticklabels(order, color=ink)
-        ax.set_ylabel("Students (%)", color=ink)
-        ax.set_title("Letter grades", color=ink, loc="left")
-        ax.legend(frameon=False, loc="upper right", labelcolor=ink)
+    def LetterCounts(path):
+        # The number of students with every letter, the +/- kept apart:
+        # a panel for all the students and one per section.
+        order = [l for l, b in letters]
+        for r in results:
+            if r["letter"] not in order: order.append(r["letter"])
+        fig, axes = plt.subplots(len(groups), 1, dpi=150,
+                                 figsize=(8, 1.6 + 2.4*len(groups)))
+        if len(groups) == 1: axes = [axes]
+        fig.patch.set_facecolor(surface)
+        for ax, (label, g) in zip(axes, groups):
+            Frame(ax)
+            counts = [sum(1 for r in g if r["letter"] == l) for l in order]
+            ax.bar(range(len(order)), counts, color=blue, zorder=2,
+                   width=min(0.6, 0.06*len(order)))    # thin with few letters
+            for x, n in enumerate(counts):
+                if n > 0:
+                    ax.annotate("%d" % n, (x, n), xytext=(0, 2),
+                                textcoords="offset points", ha="center",
+                                va="bottom", fontsize=8, color=muted)
+            ax.set_ylim(0, 1.15*max(counts + [1]))
+            ax.yaxis.set_major_locator(plt.MaxNLocator(nbins=5, integer=True))
+            ax.set_xticks(range(len(order)))
+            ax.set_xticklabels(order, color=ink)
+            ax.set_ylabel("Number of students", color=ink)
+            ax.set_title("%s: %d students" % (label, len(g)), color=muted,
+                         fontsize=9, loc="left")
+        fig.suptitle("Students with each letter grade", color=ink, x=0.02,
+                     ha="left")
         fig.tight_layout(); fig.savefig(path, facecolor=surface); plt.close(fig)
 
     def ShortLabels(names):
@@ -1082,16 +1250,18 @@ if plots:
               PlotFile("total.png"),
               [(l, float(b)) for l, b in letters])
     Cumulative([(label, [r["total"] for r in g]) for label, g in groups],
-               "Students above each total", "Total",
+               "Students below each total", "Total",
                PlotFile("total-cumulative.png"),
                [(l, float(b)) for l, b in letters])
     if letters:
-        LetterFractions(PlotFile("lettergrades.png"))
+        LetterCounts(PlotFile("lettergrades-counts.png"))
     if config.get("plot_categories", True):
         for c in categories:
+            points = ExamPoints(c)
             Histogram([(label, [r["scores"][c] for r in g]) for label, g in groups],
                       "Distribution of %s" % config["categories"][c]["title"],
-                      "Score (%)", PlotFile(c + ".png"))
+                      "Score (points)" if points else "Score (%)",
+                      PlotFile(c + ".png"), points=points)
             if any(table.items and len(table.items) > 1
                    for sp, table in tables[c].values()):
                 ItemMeans(c, PlotFile(c + "-items.png"))

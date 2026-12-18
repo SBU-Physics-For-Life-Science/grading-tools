@@ -6,6 +6,7 @@
 
 roster: roster.csv
 output: grades.csv
+brightspace: brightspace.csv
 plots: plots
 plot_prefix: t_
 scatter: [[homework, lab]]
@@ -17,6 +18,7 @@ round_digits: 0
 categories:
   midterm:
     title: Midterm
+    exam: true                     # an exam; the other categories are not
     weight: 30
     file: midterm-results.csv      # from exam-grader.py --by-problem
     column: Score

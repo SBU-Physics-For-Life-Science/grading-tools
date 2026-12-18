@@ -26,6 +26,7 @@
 
 import csv
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
@@ -41,6 +42,12 @@ HAVE_MATPLOTLIB = importlib.util.find_spec("matplotlib") is not None
 
 ANN, BOB, CARL, DANA, EVE = ("100000001", "100000002", "100000003",
                              "100000004", "100000005")
+
+
+# Every list of students in the printout of course-grader.py starts
+# with these columns; the lists at its end add the total and the letter.
+STUDENT = r"Last Name\s+First Name\s+ID\s+Section"
+LISTED = STUDENT + r"\s+Total\s+Letter"
 
 
 def ReadCsv(path):
@@ -191,6 +198,13 @@ class TestCourseGrader(Workspace):
         fields, rows = ReadCsv(self.File("grades.csv"))
         return fields, {r["OrgDefinedId"]: r for r in rows}
 
+    def Brightspace(self):
+        # The file for Brightspace: its bytes, its header and its rows.
+        with open(self.File("brightspace.csv"), "rb") as f:
+            raw = f.read()
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8"), newline="")))
+        return raw, rows[0], rows[1:]
+
     def test_output_columns(self):
         self.Course("course.yaml")
         fields, rows = self.Grades()
@@ -288,8 +302,12 @@ class TestCourseGrader(Workspace):
         # Lines above the Pearson header skipped, the points row read.
         self.assertIn("homework [1]", out)
         # The extra row of the lab file and the students without bonus.
-        self.assertIn("lab: 1 row of lab.csv match nobody on the roster", out)
-        self.assertIn("Nobody Zed", out)
+        # The lab file names its students, it has no id; somebody who
+        # is not on the roster has no section either.
+        self.assertRegex(
+            out, r"lab: 1 row of lab\.csv match nobody on the roster:\n"
+                 r"\s+" + STUDENT + r"\n"
+                 r"\s+Nobody\s+Zed\s+NA\s+NA\n")
         self.assertIn("bonus: 3 roster students not in the file", out)
         # exam-grader.py writes every roster student, so none is missing.
         self.assertNotIn("midterm: ", out)
@@ -300,15 +318,25 @@ class TestCourseGrader(Workspace):
         self.assertRegex(out, r"letter grades section 02: B 1\s+F 1\s+I 1")
         self.assertIn("4 students with exceptions", out)
         # Dana is 0.2 from a D; Carl's letter is forced, so not listed.
-        self.assertIn("STUDENTS WITHIN 0.5 OF A HIGHER LETTER: 1", out)
-        self.assertRegex(out, r"Delta Dana\s+100000004\s+02\s+total\s+59\.30\s+"
-                              r"F\s+->\s+D\s+needs \+0\.20")
+        self.assertRegex(
+            out, r"STUDENTS WITHIN 0\.5 OF A HIGHER LETTER: 1\n"
+                 r"\s+" + LISTED + r"\s+Higher Letter\s+Points Needed\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+D\s+0\.20\n")
 
     def test_zero_scores_without_exception(self):
+        # The midterm is marked as an exam, the homework and the lab
+        # are assignments: three lists, with every student in one.
+        EXAMS = "STUDENTS WITH A SCORE OF ZERO IN EXAMS ONLY AND NO EXCEPTION: "
+        WORK = ("STUDENTS WITH A SCORE OF ZERO IN ASSIGNMENTS ONLY AND NO"
+                " EXCEPTION: ")
+        BOTH = ("STUDENTS WITH A SCORE OF ZERO IN BOTH EXAMS AND ASSIGNMENTS"
+                " AND NO EXCEPTION: ")
+        HEAD = r"\s+" + LISTED + r"\s+Zero In\n"
         # Dana has a score of zero in the midterm, but also an
         # exception; nobody else has a zero in a regular category.
         out = self.Course("-n", "course.yaml").stdout
-        self.assertIn("STUDENTS WITH A SCORE OF ZERO AND NO EXCEPTION: 0", out)
+        self.assertIn(EXAMS + "0\n" + WORK + "0\n" + BOTH + "0\nSTUDENTS WITH",
+                      out)
         # Without her exception Dana is listed, with the category in
         # which she has zero: 0 + 75*0.3 + 80*0.4 = 54.5.  A zero in an
         # extra-credit category is not listed: Dana's bonus is not
@@ -326,23 +354,21 @@ class TestCourseGrader(Workspace):
             text = text.replace(exception, "")
         with open(path, "w") as f: f.write(text)
         out = self.Course("-n", "course.yaml").stdout
-        self.assertRegex(
-            out, r"STUDENTS WITH A SCORE OF ZERO AND NO EXCEPTION: 1\n"
-                 r"\s+Delta Dana\s+100000004\s+02\s+total\s+54\.50\s+F\s+midterm\n"
-                 r"STUDENTS WITH")
-        # A student who is not in the file of a category has zero there
-        # and is listed, after those with a higher total.  Eve without
-        # the lab, HW 3 counted as zero: 15 + 66.67*0.3 = 35.
+        DANA = r"\s+Delta\s+Dana\s+100000004\s+02\s+54\.50\s+F\s+midterm\n"
+        self.assertRegex(out, EXAMS + r"1\n" + HEAD + DANA
+                              + WORK + r"0\n" + BOTH + r"0\nSTUDENTS WITH")
+        # A student who is not in the file of a category has zero there:
+        # Eve without the lab, HW 3 counted as zero, 15 + 66.67*0.3 = 35.
+        # The lab is an assignment, so she is in the second list.
         with open(self.File("lab.csv")) as f: lab = f.read()
         self.assertIn("Epsilon,Eve,86.25,\n", lab)
         with open(self.File("lab.csv"), "w") as f:
             f.write(lab.replace("Epsilon,Eve,86.25,\n", ""))
         out = self.Course("-n", "course.yaml").stdout
-        self.assertRegex(
-            out, r"STUDENTS WITH A SCORE OF ZERO AND NO EXCEPTION: 2\n"
-                 r"\s+Delta Dana\s+100000004\s+02\s+total\s+54\.50\s+F\s+midterm\n"
-                 r"\s+Epsilon Eve\s+100000005\s+02\s+total\s+35\.00\s+F\s+lab\n"
-                 r"STUDENTS WITH")
+        EVE = r"\s+Epsilon\s+Eve\s+100000005\s+02\s+35\.00\s+F\s+lab\n"
+        self.assertRegex(out, EXAMS + r"1\n" + HEAD + DANA
+                              + WORK + r"1\n" + HEAD + EVE
+                              + BOTH + r"0\nSTUDENTS WITH")
         # A category that does not count for a student is not a zero:
         # with "missing_student: ignore" the lab is excluded for Eve.
         self.assertIn("    file: lab.csv\n", text)
@@ -351,20 +377,60 @@ class TestCourseGrader(Workspace):
                                  "    file: lab.csv\n"
                                  "    missing_student: ignore\n"))
         out = self.Course("-n", "course.yaml").stdout
+        self.assertRegex(out, EXAMS + r"1\n" + HEAD + DANA
+                              + WORK + r"0\n" + BOTH + r"0\nSTUDENTS WITH")
+        # A zero in the exam and in an assignment: the student is in the
+        # third list only.  Dana without the lab: 75*0.3 = 22.5.
+        with open(path, "w") as f: f.write(text)
+        self.assertIn("Delta,Dana,80,2\n", lab)
+        with open(self.File("lab.csv"), "w") as f:
+            f.write(lab.replace("Epsilon,Eve,86.25,\n", "")
+                       .replace("Delta,Dana,80,2\n", ""))
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertRegex(
+            out, EXAMS + r"0\n" + WORK + r"1\n" + HEAD + EVE
+                 + BOTH + r"1\n" + HEAD
+                 + r"\s+Delta\s+Dana\s+100000004\s+02\s+22\.50\s+F"
+                   r"\s+midterm, lab\n"
+                 r"STUDENTS WITH")
+
+    def test_zero_scores_without_exams(self):
+        # With no category marked as an exam there is one list.
+        path = self.File("course.yaml")
+        with open(path) as f: text = f.read()
+        mark = "    exam: true                     # an exam; the other" \
+               " categories are not\n"
+        self.assertIn(mark, text)
+        for exception in ('  - student: "Delta, Dana"\n'
+                          '    note: "Lab corrected"\n'
+                          '    set: {lab: 92}\n',):
+            self.assertIn(exception, text)
+            text = text.replace(exception, "")
+        with open(path, "w") as f: f.write(text.replace(mark, ""))
+        out = self.Course("-n", "course.yaml").stdout
         self.assertRegex(
             out, r"STUDENTS WITH A SCORE OF ZERO AND NO EXCEPTION: 1\n"
-                 r"\s+Delta Dana\s+100000004\s+02\s+total\s+54\.50\s+F\s+midterm\n"
-                 r"STUDENTS WITH")
+                 r"\s+" + LISTED + r"\s+Zero In\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\s+54\.50\s+F\s+midterm\n"
+                 r"STUDENTS WITH 3")
+        self.assertNotIn("EXAMS", out)
+        # The mark is true or false.
+        with open(path, "w") as f:
+            f.write(text.replace(mark, "    exam: maybe\n"))
+        proc = self.Course("-n", "course.yaml", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("'exam' of midterm must be true or false",
+                      proc.stdout + proc.stderr)
 
     def test_missed_labs(self):
         # The lab file has a column with the number of missed labs: Ann
         # 1, Bob 3, Dana 2 and Zed, who is not on the roster, 4.  The
         # students with 3 or more are listed; Bob has an exception.
+        HEAD = r"\s+" + LISTED + r"\s+Missed Labs\s+Exception\n"
         out = self.Course("-n", "course.yaml").stdout
         self.assertRegex(
-            out, r"STUDENTS WITH 3 OR MORE MISSED LABS: 1\n"
-                 r"\s+Beta Bob\s+100000002\s+01\s+total\s+55\.71\s+F\s+missed 3"
-                 r"\s+\(exception\)\n"
+            out, r"STUDENTS WITH 3 OR MORE MISSED LABS: 1\n" + HEAD
+                 + r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+3\s+yes\n"
                  r"STUDENTS WITHIN")
         # Without "missed_min" one missed lab is enough.  The highest
         # total comes first; an empty cell is no missed lab.
@@ -377,14 +443,13 @@ class TestCourseGrader(Workspace):
         with open(path, "w") as f: f.write(text.replace(minimum, ""))
         out = self.Course("-n", "course.yaml").stdout
         self.assertRegex(
-            out, r"STUDENTS WITH 1 OR MORE MISSED LABS: 3\n"
-                 r"\s+Alpha Ann\s+100000001\s+01\s+total\s+101\.00\s+A\s+missed 1\n"
-                 r"\s+Delta Dana\s+100000004\s+02\s+total\s+59\.30\s+F\s+missed 2"
-                 r"\s+\(exception\)\n"
-                 r"\s+Beta Bob\s+100000002\s+01\s+total\s+55\.71\s+F\s+missed 3"
-                 r"\s+\(exception\)\n"
+            out, r"STUDENTS WITH 1 OR MORE MISSED LABS: 3\n" + HEAD
+                 + r"\s+Alpha\s+Ann\s+100000001\s+01\s+101\.00\s+A\s+1\s+no\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+2\s+yes\n"
+                 r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+3\s+yes\n"
                  r"STUDENTS WITHIN")
-        # Nobody on the roster reaches 4: the list is empty.
+        # Nobody on the roster reaches 4: the list is empty and has no
+        # row naming the columns.
         with open(path, "w") as f:
             f.write(text.replace(minimum, "    missed_min: 4\n"))
         out = self.Course("-n", "course.yaml").stdout
@@ -395,7 +460,7 @@ class TestCourseGrader(Workspace):
             f.write(text.replace(column, "").replace(minimum, ""))
         out = self.Course("-n", "course.yaml").stdout
         self.assertNotIn("OR MORE", out)
-        self.assertIn("STUDENTS WITH A SCORE OF ZERO AND NO EXCEPTION: 0\n"
+        self.assertIn("AND ASSIGNMENTS AND NO EXCEPTION: 0\n"
                       "STUDENTS WITHIN", out)
 
     def test_bad_missed_labs_are_rejected(self):
@@ -434,48 +499,186 @@ class TestCourseGrader(Workspace):
         self.Course("course.yaml")
         self.assertTrue(os.path.exists(self.File("grades.csv")))
 
-    def test_lists_name_the_section(self):
-        # The roster has two sections: every line of the lists gives
-        # the number of the student's section after the id.
+    def test_lists_of_students(self):
+        # Every list of students starts with a row naming its columns:
+        # the last name, the first name, the id and the section come
+        # first.  Bob, Dana and Eve are not in bonus.csv.
         out = self.Course("-n", "course.yaml").stdout
-        self.assertRegex(out, r"Beta Bob\s+100000002\s+01\s+total"
-                              r"\s+55\.71\s+F\s+missed 3")
-        self.assertRegex(out, r"Delta Dana\s+100000004\s+02\s+total"
-                              r"\s+59\.30\s+F\s+->\s+D")
-        # With everybody in one section there is nothing to say.
+        self.assertRegex(
+            out, r"bonus: 3 roster students not in the file .*:\n"
+                 r"\s+" + STUDENT + r"\n"
+                 r"\s+Beta\s+Bob\s+100000002\s+01\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\n"
+                 r"\s+Epsilon\s+Eve\s+100000005\s+02\n")
+        self.assertRegex(out, r"(?m)^\s+" + LISTED + r"\s+Missed Labs"
+                              r"\s+Exception\n"
+                              r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s")
+        # No line gives a name any other way.
+        for name in ("Alpha Ann", "Beta Bob", "Delta Dana", "Epsilon Eve",
+                     "Nobody Zed", "Ann Alpha", "Bob Beta", "Dana Delta"):
+            self.assertNotIn(name, out)
+        # The section is given also when the roster has only one.
         with open(self.File("roster.csv")) as f: lines = f.read().splitlines()
         self.assertTrue(lines[0].endswith(",Section"))
-        lines = [lines[0]] + [l.rsplit(",", 1)[0] + ",1" for l in lines[1:]]
         with open(self.File("roster.csv"), "w") as f:
-            f.write("\n".join(lines) + "\n")
+            f.write("\n".join([lines[0]] + [l.rsplit(",", 1)[0] + ",1"
+                                            for l in lines[1:]]) + "\n")
         out = self.Course("-n", "course.yaml").stdout
-        self.assertRegex(out, r"Beta Bob\s+100000002\s+total\s+55\.71\s+F"
-                              r"\s+missed 3")
-        self.assertNotRegex(out, r"10000000\d\s+\S+\s+total")
+        self.assertRegex(out, r"(?m)^\s+Delta\s+Dana\s+100000004\s+01$")
+        self.assertRegex(out, r"(?m)^\s+Beta\s+Bob\s+100000002\s+01"
+                              r"\s+55\.71\s+F\s")
+        # A roster without sections: the section is not known.
+        with open(self.File("roster.csv"), "w") as f:
+            f.write("\n".join(l.rsplit(",", 1)[0] for l in lines) + "\n")
+        with open(self.File("course.yaml")) as f: config = f.read().splitlines()
+        kept = [l for l in config if not l.startswith("    sections:")
+                and not l.startswith("      1: {drop_lowest")]
+        self.assertEqual(len(kept), len(config) - 2)
+        with open(self.File("course.yaml"), "w") as f:
+            f.write("\n".join(kept) + "\n")
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertRegex(out, r"(?m)^\s+Delta\s+Dana\s+100000004\s+NA$")
+        self.assertRegex(out, r"(?m)^\s+Beta\s+Bob\s+100000002\s+NA"
+                              r"\s+\d+\.\d\d\s+F\s")
 
     def test_student_breakdown(self):
         out = self.Course("-n", "-s", "Beta, Bob", "course.yaml").stdout
-        self.assertIn("Beta Bob  id 100000002", out)
+        self.assertRegex(out, r"(?m)^" + STUDENT + r"\n"
+                              r"Beta\s+Bob\s+100000002\s+01$")
         self.assertIn("note: Missed the midterm", out)
         self.assertRegex(out, r"midterm\s+score\s+25\.00%\s+weight\s+0\.00%"
                               r".*\(excluded\)")
         self.assertRegex(out, r"HW 2\s+0\.00 / 10\s+=\s+0\.00%\s+dropped")
         self.assertIn("total 55.71 (without extra credit 55.71)  letter F", out)
 
+    def test_brightspace_file(self):
+        # The layout that the gradebook of Brightspace imports: the
+        # names and the id, a column per grade item and a last column
+        # with "#".  The midterm, an exam of 4 points, is in points and
+        # the other categories are in percent.  Bob's midterm is
+        # excluded and his cell stays empty.
+        out = self.Course("course.yaml").stdout
+        raw, header, rows = self.Brightspace()
+        self.assertEqual(header, [
+            "Last Name", "First Name", "OrgDefinedId",
+            "Midterm Points Grade <Numeric MaxPoints:4>",
+            "Homework Points Grade <Numeric MaxPoints:100>",
+            "Lab Points Grade <Numeric MaxPoints:100>",
+            "Bonus Points Grade <Numeric MaxPoints:100>",
+            "Total Points Grade <Numeric MaxPoints:100>",
+            "Letter Text Grade", "End-of-Line Indicator"])
+        self.assertEqual(rows, [
+            ["Alpha", "Ann", ANN, "4", "100", "90", "100", "100", "A", "#"],
+            ["Beta", "Bob", BOB, "", "50", "60", "0", "55.71", "F", "#"],
+            ["Gamma", "Carl", CARL, "3", "80", "70", "50", "77", "I", "#"],
+            ["Delta", "Dana", DANA, "0", "75", "92", "0", "59.3", "F", "#"],
+            ["Epsilon", "Eve", EVE, "2", "100", "86.25", "0", "79.5", "B",
+             "#"]])
+        # Ann's total of 101, with the bonus, is above the maximum of
+        # the item: it is written as 100 and the printout names her,
+        # after the other lists.  The results file keeps the 101.
+        self.assertRegex(
+            out, r"STUDENTS WITHIN 0\.5 OF A HIGHER LETTER: 1\n.*\n.*\n"
+                 r"STUDENTS WITH A TOTAL ABOVE 100, WRITTEN AS 100 FOR"
+                 r" BRIGHTSPACE: 1\n"
+                 r"\s+" + LISTED + r"\n"
+                 r"\s+Alpha\s+Ann\s+100000001\s+01\s+101\.00\s+A\n")
+        fields, grades = self.Grades()
+        self.assertEqual(grades[ANN]["Total"], "101.00")
+        # No byte order mark, and lines that end as in an export.
+        self.assertTrue(raw.startswith(b"Last Name,First Name,OrgDefinedId,"))
+        self.assertEqual(raw.count(b"#\r\n"), 5)
+        self.assertEqual(raw.count(b"\n"), 6)
+
+    def test_brightspace_variants(self):
+        path = self.File("course.yaml")
+        with open(path, encoding="utf-8") as f: text = f.read()
+        def Configure(old, new):
+            self.assertIn(old, text)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text.replace(old, new))
+        # A letter with a minus keeps it in the results and gets a
+        # hyphen in the file for Brightspace, which is then all ASCII.
+        Configure("{A: 90, B: 80,", '{A: 90, "B\u2212": 80,')
+        self.Course("course.yaml")
+        fields, grades = self.Grades()
+        self.assertEqual(grades[EVE]["Letter"], "B\u2212")
+        raw, header, rows = self.Brightspace()
+        self.assertEqual(rows[4][-2], "B-")
+        self.assertEqual(raw.decode("ascii"), raw.decode("utf-8"))
+        # A category that is not marked as an exam is in percent.
+        Configure("    exam: true", "    exam: false")
+        self.Course("course.yaml")
+        raw, header, rows = self.Brightspace()
+        self.assertEqual(header[3],
+                         "Midterm Points Grade <Numeric MaxPoints:100>")
+        self.assertEqual([r[3] for r in rows], ["100", "", "75", "0", "50"])
+        # Two grade items cannot have the same name: the run stops
+        # before it writes anything.
+        os.remove(self.File("grades.csv"))
+        os.remove(self.File("brightspace.csv"))
+        Configure("title: Bonus", "title: Total")
+        proc = self.Course("course.yaml", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("2 grade items named 'Total'", proc.stdout + proc.stderr)
+        self.assertFalse(os.path.exists(self.File("grades.csv")))
+        self.assertFalse(os.path.exists(self.File("brightspace.csv")))
+        # Without "brightspace" only the results are written, and the
+        # printout has no list of totals above 100.
+        Configure("brightspace: brightspace.csv\n", "")
+        out = self.Course("course.yaml").stdout
+        self.assertTrue(os.path.exists(self.File("grades.csv")))
+        self.assertFalse(os.path.exists(self.File("brightspace.csv")))
+        self.assertNotIn("BRIGHTSPACE", out)
+
+    def test_brightspace_percent_as_in_results(self):
+        # The percent of a category is the one of the results file,
+        # also when the score sits on the edge between two roundings:
+        # the average of 90.08 and 90.09 is written 90.09 in both.
+        with open(self.File("scores.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,HW 1,HW 2\n%s,90.08,90.09\n" % ANN)
+        with open(self.File("scores.yaml"), "w") as f:
+            f.write("roster: roster.csv\n"
+                    "output: grades.csv\n"
+                    "brightspace: brightspace.csv\n"
+                    "letter_grades: {A: 90, F: 0}\n"
+                    "categories:\n"
+                    "  homework:\n"
+                    "    weight: 100\n"
+                    "    file: scores.csv\n"
+                    "    columns: 'HW *'\n")
+        out = self.Course("scores.yaml").stdout
+        fields, grades = self.Grades()
+        raw, header, rows = self.Brightspace()
+        self.assertEqual(header[3],
+                         "homework Points Grade <Numeric MaxPoints:100>")
+        self.assertEqual(grades[ANN]["homework"], "90.09")
+        self.assertEqual(rows[0][:4], ["Alpha", "Ann", ANN, "90.09"])
+        # The total is the one of the results file as well.
+        self.assertEqual(float(rows[0][4]), float(grades[ANN]["Total"]))
+        self.assertEqual(rows[0][5:], ["A", "#"])
+        self.assertIn("WRITTEN AS 100 FOR BRIGHTSPACE: 0\n", out)
+
     def test_dry_run_writes_nothing(self):
         out = self.Course("-n", "course.yaml").stdout
         self.assertIn("Dry run: no files written", out)
         self.assertFalse(os.path.exists(self.File("grades.csv")))
+        self.assertFalse(os.path.exists(self.File("brightspace.csv")))
+        # The lists of students are printed all the same.
+        self.assertIn("WRITTEN AS 100 FOR BRIGHTSPACE: 1\n", out)
         self.assertFalse(os.path.exists(self.File("plots")))
 
     @unittest.skipUnless(HAVE_MATPLOTLIB, "matplotlib is not installed")
     def test_plots(self):
         self.Course("course.yaml")
         names = set(os.listdir(self.File("plots")))
-        for name in ("total.png", "total-cumulative.png", "lettergrades.png",
+        for name in ("total.png", "total-cumulative.png",
+                     "lettergrades-counts.png",
                      "midterm.png", "homework.png", "lab.png", "bonus.png",
                      "homework-items.png", "scatter-homework-lab.png"):
             self.assertIn("t_" + name, names)
+        # The letters are plotted once, with the +/- kept apart.
+        self.assertNotIn("t_lettergrades.png", names)
         # Categories with a single column get no item plot.
         self.assertNotIn("t_midterm-items.png", names)
 

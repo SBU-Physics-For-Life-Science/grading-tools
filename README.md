@@ -110,13 +110,20 @@ Students are matched by id when the file has one, otherwise by name;
 `aliases` map a student to a different name used in a file.
 A category can have `sections` with different settings for the
 students of each section of the roster: another file, other columns
-or another number of dropped scores.
+or another number of dropped scores.  A category that is an exam is
+marked with `exam: true`.
 
 The score of a category is the average, in percent, of its items
 after the drops.  The total is the sum of score × weight; the weights
 of extra-credit categories add on top of 100.  A student missing from
 a file gets 0 in that category and is listed in the printout, as are
 the rows of a file that match nobody on the roster.
+
+Every list of students in the printout is a table.  Its first row
+names the columns, which always start with `Last Name`, `First Name`,
+`ID` and `Section`.  What is not known is written `NA`: the id of a
+row from a file that has only names, the section of somebody who is
+not on the roster.
 
 `exceptions` adjust single students: exclude a category and move its
 weight to the other categories (all of them in proportion to their
@@ -134,21 +141,49 @@ and for each section of the roster.  With `plots`, a folder receives
 a histogram of the totals (with the letter bounds) and one of every
 category, each figure holding a panel for all the students and one
 per section (`plot_categories: false` keeps only the totals).  The
+histogram of an exam has one bar per point, as the plot of
+`exam-grader.py`; the others have bins of 5%.  The
 folder also gets a cumulative curve of the totals with the letter
-bounds (`total-cumulative.png`), the fraction of A, B, C, D and F in
-every group (`lettergrades.png`), the mean score of every item of a
-category with several items (`homework-items.png`, ...) and, for the
-pairs of categories listed under `scatter`, one category against the
-other with a point per student (`scatter-homework-final.png`);
+bounds, the share of the students below each total
+(`total-cumulative.png`), the number of students with every letter in
+a panel for all the students and one per section
+(`lettergrades-counts.png`), the mean score of every item
+of a category with several items (`homework-items.png`, ...) and, for
+the pairs of categories listed under `scatter`, one category against
+the other with a point per student (`scatter-homework-final.png`);
 `plot_prefix` goes in front of every figure's name.
 
+With `brightspace`, one more CSV holds the same grades in the layout
+that the gradebook of Brightspace imports, the one of the files it
+exports: `Last Name`, `First Name`, `OrgDefinedId`, a column per grade
+item and `End-of-Line Indicator` with `#` on every row.  The grade
+items are the categories under their `title`, then `Total` and
+`Letter`:
+
+```
+Last Name,First Name,OrgDefinedId,Midterm Points Grade <Numeric MaxPoints:12>,Homework Points Grade <Numeric MaxPoints:100>,Total Points Grade <Numeric MaxPoints:100>,Letter Text Grade,End-of-Line Indicator
+Doe,Jane,100000001,9,88.83,84.2,A-,#
+```
+
+An exam (`exam: true`, a single column worth a whole number of
+points) is given in points and any other category in percent.  The
+cell of a category that is excluded for a student is empty, and the
+minus of a letter is written as a hyphen.  An item with the same name
+in Brightspace receives the grades; to create the others, tick
+"Create new grade item when an unrecognized item is referenced" in
+the import.  A total above 100, which extra credit allows, is written
+as 100 in this file, and the printout lists the students concerned;
+the results file keeps their full total.
+
 The printout ends with lists of students to look at before the grades
-are final.  Every line gives the name, the id, the number of the
-section when the roster has more than one, the total and the letter:
+are final.  After the four columns above, every row gives the total
+and the letter:
 
 - the students who have a score of zero in a category and no
   exception, with the categories concerned.  Extra credit is left
-  out;
+  out.  When some categories are exams there are three lists, with
+  every student in one of them: a zero in exams only, in the other
+  categories (the assignments) only, in both;
 - the students who missed many labs, when the lab file has a column
   with the number of missed labs: the category names it with
   `missed_column` and gives with `missed_min` how many it takes to be
@@ -156,7 +191,9 @@ section when the roster has more than one, the total and the letter:
   missed 3 labs or more).  A student with an exception is listed too,
   and marked;
 - the students that a bump of `near_bound` points (default 0.5) would
-  move to a higher letter.
+  move to a higher letter;
+- with `brightspace`, the students with a total above 100, which that
+  file gives as 100.
 
 PyYAML is used when installed; otherwise a small built-in reader
 handles the configuration.
