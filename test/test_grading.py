@@ -25,14 +25,18 @@
 #     Eve   A  ABC E   D     2  three marks on BC (flagged, no point)
 
 import csv
+import decimal
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+from xml.etree import ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
@@ -49,11 +53,266 @@ ANN, BOB, CARL, DANA, EVE = ("100000001", "100000002", "100000003",
 STUDENT = r"Last Name\s+First Name\s+ID\s+Section"
 LISTED = STUDENT + r"\s+Total\s+Letter"
 
+# The colours of the workbook of course-grader.py: a score dropped as
+# the lowest, and a weight that is not the one of the configuration.
+ORANGE, YELLOW = "FFF8CBAD", "FFFFF2CC"
+
 
 def ReadCsv(path):
     with open(path, newline="") as f:
         reader = csv.DictReader(f)
         return reader.fieldnames, list(reader)
+
+
+###########################################################
+# A reader of the workbook that course-grader.py writes for "excel",
+# and a calculator of its formulas.  With them the tests check what a
+# spreadsheet program shows when it opens the workbook.
+SHEET_XML = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+RELATION_XML = ("{http://schemas.openxmlformats.org/officeDocument/2006/"
+                "relationships}")
+
+
+class Formula(str):
+    # The text of a formula of a workbook, without the "=" in front.
+    pass
+
+
+def ReadWorkbook(path):
+    # The sheets of a workbook, in their order, as {name: {cell: value}}
+    # with a cell named as in "E4".  A value is a number, a text or a
+    # Formula; an empty cell is not there.  The colours that fill the
+    # cells come the same way, None for a cell that is not filled.
+    def Xml(archive, name):
+        return ElementTree.fromstring(archive.read(name))
+    sheets, fills = dict(), dict()
+    with zipfile.ZipFile(path) as archive:
+        styles = Xml(archive, "xl/styles.xml")
+        colours = [fill.find("%spatternFill/%sfgColor" % (SHEET_XML, SHEET_XML))
+                   for fill in styles.find(SHEET_XML + "fills")]
+        colours = [None if c is None else c.get("rgb") for c in colours]
+        formats = [colours[int(xf.get("fillId"))]
+                   for xf in styles.find(SHEET_XML + "cellXfs")]
+        target = {r.get("Id"): r.get("Target")
+                  for r in Xml(archive, "xl/_rels/workbook.xml.rels")}
+        book = Xml(archive, "xl/workbook.xml")
+        for sheet in book.iter(SHEET_XML + "sheet"):
+            root = Xml(archive, "xl/" + target[sheet.get(RELATION_XML + "id")])
+            cells, filled = dict(), dict()
+            for c in root.iter(SHEET_XML + "c"):
+                formula = c.find(SHEET_XML + "f")
+                if formula is not None:
+                    value = Formula(formula.text)
+                elif c.get("t") == "inlineStr":
+                    value = "".join(t.text or ""
+                                    for t in c.iter(SHEET_XML + "t"))
+                elif c.find(SHEET_XML + "v") is not None:
+                    value = float(c.find(SHEET_XML + "v").text)
+                else:
+                    value = None
+                if value is not None: cells[c.get("r")] = value
+                filled[c.get("r")] = formats[int(c.get("s", 0))]
+            sheets[sheet.get("name")] = cells
+            fills[sheet.get("name")] = filled
+    return sheets, fills
+
+
+class Calculator:
+    # Computes the cells of a workbook read by ReadWorkbook as a
+    # spreadsheet program does.  It knows the operators and the
+    # functions that course-grader.py writes, and nothing else.  An
+    # empty cell is None.  Of a range, SUM, COUNT, AVERAGE, MAX and
+    # SMALL take the numbers and ignore the texts and the empty cells;
+    # IF computes only the value that it returns; ROUND rounds a half
+    # away from zero.
+    TOKEN = re.compile(r"""\s*(?:
+        (?P<number>\d+(?:\.\d+)?)
+      | "(?P<text>(?:[^"]|"")*)"
+      | (?P<cells>(?:'(?P<sheet>(?:[^']|'')+)'!)?
+            \$?(?P<c1>[A-Z]+)\$?(?P<r1>\d+)
+            (?::\$?(?P<c2>[A-Z]+)\$?(?P<r2>\d+))?)
+      | (?P<name>[A-Z]+)
+      | (?P<symbol><>|<=|>=|[-+*/(),<>=]))""", re.X)
+
+    def __init__(self, sheets):
+        self.sheets = sheets
+        self.done = dict()
+
+    def Value(self, sheet, cell):
+        if (sheet, cell) not in self.done:
+            value = self.sheets[sheet].get(cell)
+            if isinstance(value, Formula):
+                self.tokens = list()
+                position = 0
+                while position < len(value):
+                    token = self.TOKEN.match(value, position)
+                    if token is None:
+                        raise ValueError("Cannot read the formula " + value)
+                    self.tokens.append(token)
+                    position = token.end()
+                tree = self.Comparison()
+                if self.tokens:
+                    raise ValueError("Cannot read the formula " + value)
+                value = self.Compute(tree, sheet)
+            self.done[(sheet, cell)] = value
+        return self.done[(sheet, cell)]
+
+    # The formula as a tree: ("number", 2.0), ("text", "NO"), ("cells",
+    # sheet, column, row, column, row), ("call", name, arguments),
+    # ("minus", tree) and (symbol, tree, tree).
+    def Symbol(self, *symbols):
+        if self.tokens and self.tokens[0].group("symbol") in symbols:
+            return self.tokens.pop(0).group("symbol")
+        return None
+
+    def Comparison(self):
+        left = self.Sum()
+        symbol = self.Symbol("=", "<>", "<", ">", "<=", ">=")
+        return (symbol, left, self.Sum()) if symbol else left
+
+    def Sum(self):
+        left = self.Product()
+        while True:
+            symbol = self.Symbol("+", "-")
+            if not symbol: return left
+            left = (symbol, left, self.Product())
+
+    def Product(self):
+        left = self.Factor()
+        while True:
+            symbol = self.Symbol("*", "/")
+            if not symbol: return left
+            left = (symbol, left, self.Factor())
+
+    def Factor(self):
+        if self.Symbol("-"): return ("minus", self.Factor())
+        if self.Symbol("("):
+            tree = self.Comparison()
+            assert self.Symbol(")")
+            return tree
+        token = self.tokens.pop(0)
+        if token.group("number"): return ("number", float(token.group(0)))
+        if token.group("text") is not None:
+            return ("text", token.group("text").replace('""', '"'))
+        if token.group("cells"):
+            sheet = token.group("sheet")
+            return ("cells", sheet and sheet.replace("''", "'"),
+                    token.group("c1"), int(token.group("r1")),
+                    token.group("c2"), int(token.group("r2") or 0))
+        name = token.group("name")
+        if name in ("TRUE", "FALSE"): return ("number", float(name == "TRUE"))
+        assert name and self.Symbol("("), token.group(0)
+        arguments = list()
+        while not self.Symbol(")"):
+            arguments.append(self.Comparison())
+            self.Symbol(",")
+        return ("call", name, arguments)
+
+    @staticmethod
+    def Column(letters):
+        index = 0
+        for letter in letters: index = 26*index + ord(letter) - ord("A") + 1
+        return index
+
+    @staticmethod
+    def Letters(index):
+        letters = ""
+        while index > 0:
+            index, digit = divmod(index - 1, 26)
+            letters = chr(ord("A") + digit) + letters
+        return letters
+
+    def Compute(self, tree, here):
+        # A number, a text, None for an empty cell or, for a range of
+        # cells, the list of its rows.
+        kind = tree[0]
+        if kind in ("number", "text"): return tree[1]
+        if kind == "cells":
+            sheet, c1, r1, c2, r2 = tree[1:]
+            if c2 is None: return self.Value(sheet or here, "%s%d" % (c1, r1))
+            return [[self.Value(sheet or here, "%s%d" % (self.Letters(c), r))
+                     for c in range(self.Column(c1), self.Column(c2) + 1)]
+                    for r in range(r1, r2 + 1)]
+        if kind == "minus": return -self.Number(self.Compute(tree[1], here))
+        if kind == "call": return self.Call(tree[1], tree[2], here)
+        left, right = [self.Compute(t, here) for t in tree[1:]]
+        if kind in ("=", "<>"):
+            # An empty cell equals an empty text and the number 0.
+            if left is None: left = "" if isinstance(right, str) else 0.0
+            if right is None: right = "" if isinstance(left, str) else 0.0
+            return (left == right) == (kind == "=")
+        left, right = self.Number(left), self.Number(right)
+        return {"+": lambda: left + right, "-": lambda: left - right,
+                "*": lambda: left*right, "/": lambda: left/right,
+                "<": lambda: left < right, ">": lambda: left > right,
+                "<=": lambda: left <= right, ">=": lambda: left >= right
+                }[kind]()
+
+    @staticmethod
+    def Number(value):
+        if value is None: return 0.0
+        if isinstance(value, str): raise ValueError("#VALUE!: " + value)
+        return float(value)
+
+    @staticmethod
+    def Numbers(values):
+        # The numbers of some arguments: of a range only its numbers.
+        out = list()
+        for value in values:
+            if isinstance(value, list):
+                out += [v for row in value for v in row
+                        if isinstance(v, float)]
+            else:
+                out.append(Calculator.Number(value))
+        return out
+
+    def Call(self, name, arguments, here):
+        if name == "IF":
+            chosen = 1 if self.Compute(arguments[0], here) else 2
+            return self.Compute(arguments[chosen], here)
+        values = [self.Compute(a, here) for a in arguments]
+        if name == "ISNUMBER": return isinstance(values[0], float)
+        if name == "SUM": return sum(self.Numbers(values))
+        if name == "COUNT": return float(len(self.Numbers(values)))
+        if name == "MAX": return max(self.Numbers(values) or [0.0])
+        if name == "AVERAGE":
+            numbers = self.Numbers(values)
+            return sum(numbers)/len(numbers)
+        if name == "SMALL":
+            return sorted(self.Numbers(values[:1]))[int(values[1]) - 1]
+        if name == "ABS": return abs(self.Number(values[0]))
+        if name == "ROUND":
+            # As a spreadsheet, on the fifteen digits that it keeps.
+            unit = decimal.Decimal(1).scaleb(-int(values[1]))
+            return float(decimal.Decimal("%.15g" % values[0]).quantize(
+                unit, rounding=decimal.ROUND_HALF_UP))
+        if name == "EXACT": return (values[0] or "") == (values[1] or "")
+        if name == "COUNTIF":
+            return float(sum(1 for row in values[0] for v in row
+                             if isinstance(v, str)
+                             and v.lower() == values[1].lower()))
+        if name == "LOOKUP":
+            # The result next to the last bound that the value reaches.
+            bounds, results = [[v for row in value for v in row]
+                               for value in values[1:]]
+            reached = [i for i, bound in enumerate(bounds)
+                       if bound <= self.Number(values[0])]
+            return results[reached[-1]]
+        if name == "VLOOKUP":
+            assert values[3] == 0.0
+            rows = [row for row in values[1] if row[0] == values[0]
+                    and type(row[0]) is type(values[0])]
+            return rows[0][int(values[2]) - 1]
+        raise ValueError("Unknown function " + name)
+
+
+def RowOf(cells, sid):
+    # The row of a student in a sheet of the workbook, from the id in
+    # column C.
+    rows = [int(cell[1:]) for cell, value in cells.items()
+            if re.fullmatch(r"C\d+", cell) and value == float(sid)]
+    assert len(rows) == 1, sid
+    return rows[0]
 
 
 class Workspace(unittest.TestCase):
@@ -422,16 +681,308 @@ class TestCourseGrader(Workspace):
         self.assertIn("'exam' of midterm must be true or false",
                       proc.stdout + proc.stderr)
 
+    def Dropped(self, category):
+        # The file of the scores dropped in a category: its header and
+        # its rows.
+        with open(self.File("dropped-%s.csv" % category), newline="",
+                  encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        return rows[0], rows[1:]
+
+    DROPPED = ["Last Name", "First Name", "ID", "Section", "Dropped Item",
+               "Score", "Out Of"]
+
+    def test_dropped_scores_file(self):
+        # "dropped_scores: dropped.csv" writes a file per category with
+        # dropped scores, here dropped-homework.csv.  Section 1 drops
+        # the lowest homework.  Ann has 100% on all three, so the first
+        # one of the file goes; Bob has 50%, 0% and 50%, so HW 2 goes.
+        # The score and the maximum are those of the file of the
+        # scores.  Section 2 drops nothing, and the HW 3 that an
+        # exception leaves out for Eve is not a lowest score.  None of
+        # this is printed.
+        ANN_ROW = ["Alpha", "Ann", ANN, "01", "HW 1", "10", "10"]
+        BOB_ROW = ["Beta", "Bob", BOB, "01", "HW 2", "0", "10"]
+        out = self.Course("course.yaml").stdout
+        self.assertEqual(self.Dropped("homework"),
+                         (self.DROPPED, [ANN_ROW, BOB_ROW]))
+        self.assertIn("Dropped scores written to", out)
+        self.assertNotIn("HW 1", out)
+        # Only the homework has dropped scores: no other file.
+        self.assertEqual([n for n in os.listdir(self.dir) if "dropped" in n],
+                         ["dropped-homework.csv"])
+        # An exception that drops two for Carl, in section 2: 80%, 60%
+        # and 100%, so HW 1 and HW 2 go, a row for each in the order
+        # of the file.
+        path = self.File("course.yaml")
+        with open(path) as f: text = f.read()
+        def Configure(old, new):
+            self.assertIn(old, text)
+            with open(path, "w") as f: f.write(text.replace(old, new))
+        note = '    note: "Incomplete"\n'
+        Configure(note, note + "    drop_lowest: {homework: 2}\n")
+        self.Course("course.yaml")
+        self.assertEqual(self.Dropped("homework"), (self.DROPPED, [
+            ANN_ROW, BOB_ROW,
+            ["Gamma", "Carl", CARL, "02", "HW 1", "8", "10"],
+            ["Gamma", "Carl", CARL, "02", "HW 2", "6", "10"]]))
+        # Without any drop no file is written.
+        os.remove(self.File("dropped-homework.csv"))
+        Configure("      1: {drop_lowest: 1}", "      1: {}")
+        out = self.Course("course.yaml").stdout
+        self.assertFalse(os.path.exists(self.File("dropped-homework.csv")))
+        self.assertNotIn("Dropped scores", out)
+        # Nor without "dropped_scores".
+        Configure("dropped_scores: dropped.csv\n", "")
+        out = self.Course("course.yaml").stdout
+        self.assertFalse(os.path.exists(self.File("dropped-homework.csv")))
+        self.assertNotIn("Dropped scores", out)
+
+    def test_dropped_scores_of_several_categories(self):
+        # Every category with dropped scores has its own file.  An
+        # empty cell counts as 0 and is the one dropped; the section,
+        # which this roster does not give, is written NA.
+        with open(self.File("few.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,Last Name,First Name\n%s,Alpha,Ann\n" % ANN)
+        with open(self.File("scores.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,HW 1,HW 2,CQ 1,CQ 2\n%s,7,,50,100\n" % ANN)
+        with open(self.File("scores.yaml"), "w") as f:
+            f.write("roster: few.csv\n"
+                    "output: grades.csv\n"
+                    "dropped_scores: dropped.csv\n"
+                    "letter_grades: {A: 90, F: 0}\n"
+                    "categories:\n"
+                    "  homework:\n"
+                    "    weight: 50\n"
+                    "    file: scores.csv\n"
+                    "    columns: 'HW *'\n"
+                    "    max: 10\n"
+                    "    drop_lowest: 1\n"
+                    "  clickers:\n"
+                    "    weight: 50\n"
+                    "    file: scores.csv\n"
+                    "    columns: 'CQ *'\n"
+                    "    drop_lowest: 1\n")
+        out = self.Course("scores.yaml").stdout
+        self.assertEqual(self.Dropped("homework"), (self.DROPPED, [
+            ["Alpha", "Ann", ANN, "NA", "HW 2", "0", "10"]]))
+        self.assertEqual(self.Dropped("clickers"), (self.DROPPED, [
+            ["Alpha", "Ann", ANN, "NA", "CQ 1", "50", "100"]]))
+        self.assertEqual(out.count("Dropped scores written to"), 2)
+        self.assertFalse(os.path.exists(self.File("dropped.csv")))
+        fields, grades = self.Grades()
+        self.assertEqual(grades[ANN]["homework"], "70.00")
+        self.assertEqual(grades[ANN]["clickers"], "100.00")
+
+    def test_scores_in_the_file_of_another_section(self):
+        # Section 1 has its own clicker file.  Ann, of section 1, also
+        # has one answer in the file of section 2; Carl, of section 2,
+        # is only in the file of section 1, with two answers, so he
+        # gets nothing.  Both are listed, the highest total first.
+        # Dana has a row without any score in the file of section 1
+        # and is not listed.
+        with open(self.File("cq-1.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,Q 1,Q 2\n"
+                    "%s,100,100\n%s,50,0\n%s,100,50\n%s,0,\n"
+                    % (ANN, BOB, CARL, DANA))
+        with open(self.File("cq-2.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,Q 1,Q 2,Q 3\n"
+                    "%s,100,100,100\n%s,50,50,50\n%s,0,100,0\n"
+                    % (DANA, EVE, ANN))
+        with open(self.File("clickers.yaml"), "w") as f:
+            f.write("roster: roster.csv\n"
+                    "output: grades.csv\n"
+                    "letter_grades: {A: 90, F: 0}\n"
+                    "categories:\n"
+                    "  clickers:\n"
+                    "    weight: 100\n"
+                    "    file: cq-2.csv\n"
+                    "    columns: 'Q *'\n"
+                    "    sections:\n"
+                    "      1: {file: cq-1.csv}\n")
+        out = self.Course("clickers.yaml").stdout
+        self.assertRegex(
+            out, r"STUDENTS WITH CLICKERS SCORES IN THE FILE OF ANOTHER"
+                 r" SECTION: 2\n"
+                 r"\s+" + LISTED + r"\s+File\s+Scores Above 0\s+Counted Now\n"
+                 r"\s+Alpha\s+Ann\s+100000001\s+01\s+100\.00\s+A\s+"
+                 r"cq-2\.csv\s+1 of 3\s+100\.00\n"
+                 r"\s+Gamma\s+Carl\s+100000003\s+02\s+0\.00\s+F\s+"
+                 r"cq-1\.csv\s+2 of 2\s+0\.00\n"
+                 r"STUDENTS WITHIN")
+        # The scores are counted as before: each student from the file
+        # of their own section.
+        fields, grades = self.Grades()
+        self.assertEqual([grades[s]["clickers"] for s in
+                          (ANN, BOB, CARL, DANA, EVE)],
+                         ["100.00", "25.00", "0.00", "100.00", "50.00"])
+        # The report of the rows that match nobody is not changed by
+        # this list: Carl's row of cq-1.csv is still in it.
+        self.assertRegex(
+            out, r"clickers: 1 row of cq-1\.csv match nobody on the roster:\n"
+                 r"\s+" + STUDENT + r"\n\s+NA\s+NA\s+100000003\s+NA\n")
+        # A category whose sections share one file has no such list.
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertNotIn("IN THE FILE OF ANOTHER SECTION", out)
+
+    def Clickers(self, exceptions, missingStudent="zero"):
+        # A course with clickers only.  Section 1 has its own file,
+        # cq-1.csv, and drops the lowest question; the others are in
+        # cq-2.csv.  Ann, of section 1, is in both; Carl, of section 2,
+        # is only in the file of section 1.
+        with open(self.File("cq-1.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,Q 1,Q 2\n"
+                    "%s,100,100\n%s,50,0\n%s,100,50\n" % (ANN, BOB, CARL))
+        with open(self.File("cq-2.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,Q 1,Q 2,Q 3\n"
+                    "%s,100,100,100\n%s,50,50,50\n%s,0,100,0\n"
+                    % (DANA, EVE, ANN))
+        with open(self.File("clickers.yaml"), "w") as f:
+            f.write("roster: roster.csv\n"
+                    "output: grades.csv\n"
+                    "dropped_scores: dropped.csv\n"
+                    "letter_grades: {A: 90, F: 0}\n"
+                    "categories:\n"
+                    "  clickers:\n"
+                    "    weight: 100\n"
+                    "    file: cq-2.csv\n"
+                    "    columns: 'Q *'\n"
+                    "    missing_student: %s\n"
+                    "    sections:\n"
+                    "      1: {file: cq-1.csv, drop_lowest: 1}\n"
+                    "exceptions:\n%s" % (missingStudent, exceptions))
+
+    def test_items_added_from_the_file_of_another_section(self):
+        # Ann moved to section 1: her three scores of section 2 count
+        # with her two of section 1, and the lowest of the five is
+        # dropped, the first 0 of section 2.  (100+100+100+0)/4 = 75.
+        # Carl is not in the file of his section, so he has a 0 in its
+        # three questions; "Q 1" of section 1 is added: 100/4 = 25.
+        self.Clickers(
+            "  - student: 'Alpha, Ann'\n"
+            "    note: 'Moved from section 2'\n"
+            "    add: {clickers: {2: 'Q *'}}\n"
+            "  - student: %s\n"
+            "    add:\n"
+            "      clickers:\n"
+            "        01: ['Q 1']\n" % CARL)
+        out = self.Course("-s", ANN, "-s", CARL, "clickers.yaml").stdout
+        fields, grades = self.Grades()
+        self.assertEqual([grades[s]["clickers"] for s in
+                          (ANN, BOB, CARL, DANA, EVE)],
+                         ["75.00", "50.00", "25.00", "100.00", "50.00"])
+        self.assertEqual(grades[ANN]["Notes"], "Moved from section 2")
+        # The breakdown names the section of an added item.
+        self.assertRegex(out, r"Q 2\s+100\.00 / 100\s+= 100\.00%\n"
+                              r"\s+Q 1 \(section 02\)\s+0\.00 / 100\s+="
+                              r"\s+0\.00%\s+dropped\n"
+                              r"\s+Q 2 \(section 02\)\s+100\.00 / 100\s+="
+                              r" 100\.00%\n"
+                              r"\s+Q 3 \(section 02\)\s+0\.00 / 100\s+="
+                              r"\s+0\.00%\n")
+        self.assertRegex(out, r"Q 3\s+0\.00 / 100\s+=\s+0\.00%\n"
+                              r"\s+Q 1 \(section 01\)\s+100\.00 / 100\s+="
+                              r" 100\.00%\n")
+        # So does the file of the dropped scores.
+        header, rows = self.Dropped("clickers")
+        self.assertEqual(header, self.DROPPED)
+        self.assertEqual(rows, [
+            ["Alpha", "Ann", ANN, "01", "Q 1 (section 02)", "0", "100"],
+            ["Beta", "Bob", BOB, "01", "Q 2", "0", "100"]])
+        # Ann's scores of the other file all count now, so she is not
+        # listed any more; Carl still has one that does not.
+        self.assertRegex(
+            out, r"STUDENTS WITH CLICKERS SCORES IN THE FILE OF ANOTHER"
+                 r" SECTION: 1\n"
+                 r"\s+" + LISTED + r"\s+File\s+Scores Above 0\s+Counted Now\n"
+                 r"\s+Gamma\s+Carl\s+100000003\s+02\s+25\.00\s+F\s+"
+                 r"cq-1\.csv\s+1 of 2\s+25\.00\n"
+                 r"STUDENTS WITHIN")
+        # Carl's row of cq-1.csv belongs to somebody on the roster now.
+        self.assertNotIn("match nobody on the roster", out)
+
+    def test_added_items_with_drops(self):
+        # "drop" leaves out items of either file, and "drop_lowest" of
+        # the exception counts among all the items.  Ann: "Q 1" of her
+        # section and "Q 1" of section 2 are left out, which leaves
+        # 100, 100 and 0, and no lowest is dropped: 200/3 = 66.67.
+        self.Clickers(
+            "  - student: 'Alpha, Ann'\n"
+            "    add: {clickers: {2: ['Q 1', 'Q 2', 'Q 3']}}\n"
+            "    drop: {clickers: ['Q 1']}\n"
+            "    drop_lowest: {clickers: 0}\n")
+        self.Course("clickers.yaml")
+        fields, grades = self.Grades()
+        self.assertEqual(grades[ANN]["clickers"], "66.67")
+        self.assertFalse(os.path.exists(self.File("dropped-clickers.csv"))
+                         and any(r[2] == ANN
+                                 for r in self.Dropped("clickers")[1]))
+        # With "missing_student: ignore" a student who is not in the
+        # file of their section has no item of it: Carl is scored on
+        # the added items alone, (100+50)/2 = 75.
+        self.Clickers("  - student: %s\n"
+                      "    add: {clickers: {1: ['Q ?']}}\n" % CARL,
+                      missingStudent="ignore")
+        self.Course("clickers.yaml")
+        fields, grades = self.Grades()
+        self.assertEqual(grades[CARL]["clickers"], "75.00")
+        self.assertEqual(grades[CARL]["weight clickers"], "100")
+
+    def test_bad_added_items_are_rejected(self):
+        # What "add" names must exist: the section, the student's row
+        # in its file and the items.  Nothing may count twice.
+        for exception, message in (
+                ("  - student: 'Alpha, Ann'\n"
+                 "    add: {clickers: {7: ['Q 1']}}\n",
+                 "adds clickers items of section 07, but the roster has no"
+                 " student of that section"),
+                ("  - student: 'Alpha, Ann'\n"
+                 "    add: {clickers: {1: ['Q 1']}}\n",
+                 "adds clickers items of section 01, which are those of the"
+                 " student's own section and count already"),
+                ("  - student: 'Beta, Bob'\n"
+                 "    add: {clickers: {2: ['Q 1']}}\n",
+                 "adds clickers items of section 02, but the student is not"
+                 " in cq-2.csv"),
+                ("  - student: 'Alpha, Ann'\n"
+                 "    add: {clickers: {2: ['Q 2', 'Q 9']}}\n",
+                 "adds clickers items of section 02, but there is no item"
+                 " 'Q 9' in cq-2.csv"),
+                ("  - student: 'Alpha, Ann'\n"
+                 "    add: {clickers: {2: ['Q 2']}}\n"
+                 "  - student: %s\n"
+                 "    add: {clickers: {2: ['Q *']}}\n" % ANN,
+                 "adds clickers items of section 02, but 'Q 2' would count"
+                 " twice"),
+                ("  - student: 'Alpha, Ann'\n"
+                 "    add: {clickers: {2: []}}\n",
+                 "adds clickers items of section 02, but names none"),
+                ("  - student: 'Alpha, Ann'\n"
+                 "    add: {clickers: ['Q 2']}\n",
+                 "'add' in the exception for Alpha, Ann must name the items"
+                 " of a section for a category"),
+                ("  - student: 'Alpha, Ann'\n"
+                 "    add: {quizzes: {2: ['Q 2']}}\n",
+                 "Unknown category 'quizzes' in the exception for Alpha,"
+                 " Ann")):
+            self.Clickers(exception)
+            proc = self.Course("clickers.yaml", check=False)
+            self.assertNotEqual(proc.returncode, 0, exception)
+            self.assertIn(message, proc.stdout + proc.stderr)
+            self.assertFalse(os.path.exists(self.File("grades.csv")))
+
     def test_missed_labs(self):
         # The lab file has a column with the number of missed labs: Ann
         # 1, Bob 3, Dana 2 and Zed, who is not on the roster, 4.  The
         # students with 3 or more are listed; Bob has an exception.
+        # The list that follows is that of Carl's I.
         HEAD = r"\s+" + LISTED + r"\s+Missed Labs\s+Exception\n"
+        NEXT = r"STUDENTS WITH THE LETTER I: 1\n"
         out = self.Course("-n", "course.yaml").stdout
         self.assertRegex(
             out, r"STUDENTS WITH 3 OR MORE MISSED LABS: 1\n" + HEAD
                  + r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+3\s+yes\n"
-                 r"STUDENTS WITHIN")
+                 + NEXT)
         # Without "missed_min" one missed lab is enough.  The highest
         # total comes first; an empty cell is no missed lab.
         path = self.File("course.yaml")
@@ -447,21 +998,141 @@ class TestCourseGrader(Workspace):
                  + r"\s+Alpha\s+Ann\s+100000001\s+01\s+101\.00\s+A\s+1\s+no\n"
                  r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+2\s+yes\n"
                  r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+3\s+yes\n"
-                 r"STUDENTS WITHIN")
+                 + NEXT)
         # Nobody on the roster reaches 4: the list is empty and has no
         # row naming the columns.
         with open(path, "w") as f:
             f.write(text.replace(minimum, "    missed_min: 4\n"))
         out = self.Course("-n", "course.yaml").stdout
         self.assertIn("STUDENTS WITH 4 OR MORE MISSED LABS: 0\n"
-                      "STUDENTS WITHIN", out)
+                      "STUDENTS WITH THE LETTER I: 1\n", out)
         # Without "missed_column" there is no such list.
         with open(path, "w") as f:
             f.write(text.replace(column, "").replace(minimum, ""))
         out = self.Course("-n", "course.yaml").stdout
         self.assertNotIn("OR MORE", out)
         self.assertIn("AND ASSIGNMENTS AND NO EXCEPTION: 0\n"
-                      "STUDENTS WITHIN", out)
+                      "STUDENTS WITH THE LETTER I: 1\n", out)
+
+    def test_letter_for_missed_labs(self):
+        # "missed_letter: F" gives an F to the students who missed
+        # "missed_min" labs or more, here 1: Ann in spite of her total
+        # of 101, Dana and Bob.  Carl and Eve missed none.
+        path = self.File("course.yaml")
+        with open(path) as f: text = f.read()
+        minimum = "    missed_min: 3\n"
+        self.assertIn(minimum, text)
+        rule = text.replace(minimum, "    missed_min: 1\n"
+                                     "    missed_letter: F\n")
+        with open(path, "w") as f: f.write(rule)
+        out = self.Course("course.yaml").stdout
+        fields, grades = self.Grades()
+        self.assertEqual([grades[s]["Letter"] for s in
+                          (ANN, BOB, CARL, DANA, EVE)],
+                         ["F", "F", "I", "F", "B"])
+        # The total is not changed, and a note says where the letter
+        # comes from.
+        self.assertEqual(grades[ANN]["Total"], "101.00")
+        self.assertEqual(grades[ANN]["Notes"], "1 Missed Labs: letter F")
+        self.assertEqual(grades[BOB]["Notes"],
+                         "Missed the midterm; 3 Missed Labs: letter F")
+        self.assertEqual(grades[EVE]["Notes"], "HW 3 excused")
+        raw, header, rows = self.Brightspace()
+        self.assertEqual([r[-2] for r in rows], ["F", "F", "I", "F", "B"])
+        # The list says so, and gives the letter of the total alone.
+        self.assertRegex(
+            out, r"STUDENTS WITH 1 OR MORE MISSED LABS: 3, GIVEN THE LETTER F:"
+                 r" 3\n"
+                 r"\s+" + LISTED + r"\s+Missed Labs\s+Letter By Total\s+"
+                 r"Exception\n"
+                 r"\s+Alpha\s+Ann\s+100000001\s+01\s+101\.00\s+F\s+1\s+A\s+no\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+2\s+F"
+                 r"\s+yes\n"
+                 r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+3\s+F\s+yes\n"
+                 r"STUDENTS WITH THE LETTER I: 1\n")
+        # A letter forced by an exception goes first: Carl keeps his I
+        # with 5 missed labs, and has no note about them.
+        with open(self.File("lab.csv")) as f: lab = f.read()
+        self.assertIn("Gamma,Carl,70,\n", lab)
+        with open(self.File("lab.csv"), "w") as f:
+            f.write(lab.replace("Gamma,Carl,70,\n", "Gamma,Carl,70,5\n"))
+        out = self.Course("course.yaml").stdout
+        fields, grades = self.Grades()
+        self.assertEqual(grades[CARL]["Letter"], "I")
+        self.assertEqual(grades[CARL]["Notes"], "Incomplete")
+        self.assertRegex(out, r"Gamma\s+Carl\s+100000003\s+02\s+[\d.]+\s+I"
+                              r"\s+5\s+\S+\s+yes\n")
+        # The title counts him among those with missed labs, not among
+        # those given the F.
+        self.assertIn("STUDENTS WITH 1 OR MORE MISSED LABS: 4, GIVEN THE"
+                      " LETTER F: 3\n", out)
+        # The rule does not apply to a student for whom the lab is
+        # excluded: Ann keeps the letter of her total.
+        with open(path, "w") as f:
+            f.write(rule + "  - student: %s\n"
+                           "    note: \"No lab\"\n"
+                           "    exclude: [lab]\n" % ANN)
+        self.Course("course.yaml")
+        fields, grades = self.Grades()
+        self.assertEqual(grades[ANN]["Letter"], "A")
+        self.assertEqual(grades[ANN]["Notes"], "No lab")
+        self.assertEqual(grades[DANA]["Letter"], "F")
+        # Without "missed_letter" nothing of this happens.
+        with open(path, "w") as f:
+            f.write(text.replace(minimum, "    missed_min: 1\n"))
+        out = self.Course("course.yaml").stdout
+        fields, grades = self.Grades()
+        self.assertEqual(grades[ANN]["Letter"], "A")
+        self.assertEqual(grades[ANN]["Notes"], "")
+        self.assertNotIn("GIVEN THE LETTER", out)
+        # The list has no letter of the total; that of Carl's I has.
+        self.assertRegex(out, r"MISSED LABS: 4\n\s+" + LISTED
+                              + r"\s+Missed Labs\s+Exception\n")
+
+    def test_letter_outside_the_scale(self):
+        # Carl has an I from an exception, a letter that is not on the
+        # scale.  He is listed after the missed labs, with the letter
+        # of his total, a C, and his note.
+        HEAD = r"\s+" + LISTED + r"\s+Letter By Total\s+Notes\n"
+        CARL_ROW = (r"\s+Gamma\s+Carl\s+100000003\s+02\s+77\.00\s+I\s+C"
+                    r"\s+Incomplete\n")
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertRegex(
+            out, r"MISSED LABS: 1\n.*\n.*\n"
+                 r"STUDENTS WITH THE LETTER I: 1\n" + HEAD + CARL_ROW
+                 + r"STUDENTS WITHIN")
+        # A second I, without a note, comes first with its higher
+        # total.  Another letter outside the scale has its own list,
+        # with the notes of all the exceptions of the student.  A
+        # letter of the scale that an exception forces has no list.
+        path = self.File("course.yaml")
+        with open(path) as f: text = f.read()
+        with open(path, "w") as f:
+            f.write(text + "  - student: %s\n"
+                           "    letter: I\n"
+                           "  - student: %s\n"
+                           "    note: \"Withdrew\"\n"
+                           "    letter: W\n"
+                           "  - student: %s\n"
+                           "    letter: F\n" % (ANN, DANA, EVE))
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertRegex(
+            out, r"STUDENTS WITH THE LETTER I: 2\n" + HEAD
+                 + r"\s+Alpha\s+Ann\s+100000001\s+01\s+101\.00\s+I\s+A\s+NA\n"
+                 + CARL_ROW
+                 + r"STUDENTS WITH THE LETTER W: 1\n" + HEAD
+                 + r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+W\s+F"
+                 r"\s+Lab corrected; Withdrew\n"
+                 r"STUDENTS WITHIN")
+        self.assertNotIn("STUDENTS WITH THE LETTER F", out)
+        # Nobody has such a letter: there is no list.
+        incomplete = ('  - student: 100000003\n'
+                      '    note: "Incomplete"\n'
+                      '    letter: I\n')
+        self.assertIn(incomplete, text)
+        with open(path, "w") as f: f.write(text.replace(incomplete, ""))
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertNotIn("STUDENTS WITH THE LETTER", out)
 
     def test_bad_missed_labs_are_rejected(self):
         path = self.File("course.yaml")
@@ -485,6 +1156,17 @@ class TestCourseGrader(Workspace):
         with open(path, "w") as f:
             f.write(text.replace("missed_min: 3", "missed_min: 0"))
         Rejected("'missed_min' of lab must be a number above 0")
+        # "missed_letter" needs the column too, and a letter of the
+        # scale.
+        with open(path, "w") as f:
+            f.write(text.replace('    missed_column: "Missed Labs"\n', "")
+                    .replace("missed_min: 3", "missed_letter: F"))
+        Rejected("has 'missed_letter' but no 'missed_column'")
+        with open(path, "w") as f:
+            f.write(text.replace("missed_min: 3\n", "missed_min: 3\n"
+                                 "    missed_letter: E\n"))
+        Rejected("'missed_letter' of lab is 'E', which is not a letter of"
+                 " 'letter_grades' (A, B, C, D, F)")
         # The cell of a student holds a number or nothing.
         with open(path, "w") as f: f.write(text)
         self.assertIn("Delta,Dana,80,2\n", lab)
@@ -550,6 +1232,352 @@ class TestCourseGrader(Workspace):
                               r".*\(excluded\)")
         self.assertRegex(out, r"HW 2\s+0\.00 / 10\s+=\s+0\.00%\s+dropped")
         self.assertIn("total 55.71 (without extra credit 55.71)  letter F", out)
+
+    def Workbook(self, name="grades.xlsx"):
+        # The sheets of the workbook of "excel", the colours of their
+        # cells and a calculator of their formulas.
+        sheets, fills = ReadWorkbook(self.File(name))
+        return sheets, fills, Calculator(sheets)
+
+    def test_excel_workbook(self):
+        # The workbook has the grades as formulas: a sheet for the
+        # total, a sheet per category and the scale.
+        out = self.Course("course.yaml").stdout
+        self.assertIn("Excel file written to", out)
+        sheets, fills, book = self.Workbook()
+        self.assertEqual(list(sheets), ["Total", "midterm", "homework",
+                                        "lab", "bonus", "Scale"])
+        total = sheets["Total"]
+        self.assertEqual(
+            [total[c + "3"] for c in "ABCDEFGHIJKLMNOPQRSTUV"],
+            ["Last Name", "First Name", "ID", "Section", "midterm",
+             "homework", "lab", "bonus", "weight midterm", "weight homework",
+             "weight lab", "weight bonus", "Total By Formula",
+             "Total By Grader", "Difference", "Rounded Total",
+             "Letter By Total", "Forced Letter", "Letter By Formula",
+             "Letter By Grader", "Same Letter", "Notes"])
+        # The weights of the configuration are above these names.
+        self.assertEqual([total[c + "2"] for c in "IJKL"], [30, 30, 40, 5])
+        # For every student the formulas give what the results file
+        # has: the scores, the total and the letter.
+        names = ("midterm", "homework", "lab", "bonus")
+        fields, grades = self.Grades()
+        for row, sid in enumerate((ANN, BOB, CARL, DANA, EVE), 4):
+            grade = grades[sid]
+            self.assertEqual(total["A%d" % row], grade["Last Name"])
+            self.assertEqual(total["C%d" % row], float(sid))
+            for column, c in zip("EFGH", names):
+                cell = "%s%d" % (column, row)
+                self.assertIsInstance(total[cell], Formula)
+                self.assertEqual("%.2f" % book.Value("Total", cell), grade[c])
+            for column, c in zip("IJKL", names):
+                self.assertEqual("%g" % total["%s%d" % (column, row)],
+                                 grade["weight " + c])
+            self.assertIsInstance(total["M%d" % row], Formula)
+            self.assertEqual("%.2f" % book.Value("Total", "M%d" % row),
+                             grade["Total"])
+            self.assertEqual("%.2f" % total["N%d" % row], grade["Total"])
+            self.assertAlmostEqual(book.Value("Total", "O%d" % row), 0, 9)
+            self.assertEqual(book.Value("Total", "S%d" % row), grade["Letter"])
+            self.assertEqual(total["T%d" % row], grade["Letter"])
+            self.assertEqual(book.Value("Total", "U%d" % row), "yes")
+            self.assertEqual(total.get("V%d" % row, ""), grade["Notes"])
+        # Above the columns: the largest difference and the number of
+        # letters that differ.
+        self.assertEqual(total["O1"], "MAX(O4:O8)")
+        self.assertAlmostEqual(book.Value("Total", "O1"), 0, 9)
+        self.assertEqual(total["U1"], 'COUNTIF(U4:U8,"NO")')
+        self.assertEqual(book.Value("Total", "U1"), 0)
+        # A score comes from the sheet of its category by the id of
+        # the student, and the total is the sum of the scores times
+        # their weights.
+        self.assertEqual(total["E4"],
+                         "VLOOKUP($C4,'midterm'!$C$4:$E$8,3,FALSE)")
+        self.assertEqual(total["M4"], "(E4*I4+F4*J4+G4*K4+H4*L4)/100")
+        self.assertEqual(total["O4"], "ABS(M4-N4)")
+        # The letter is the one of the rounded total on the scale:
+        # Eve's 79.5 rounds to 80, a B.
+        self.assertEqual(total["P8"], "ROUND(M8,0)")
+        self.assertEqual(book.Value("Total", "P8"), 80)
+        self.assertEqual(
+            total["Q8"], "LOOKUP(P8,'Scale'!$A$2:$A$6,'Scale'!$B$2:$B$6)")
+        self.assertEqual(total["S8"], 'IF(R8<>"",R8,Q8)')
+        self.assertEqual(total["U8"], 'IF(EXACT(S8,T8),"yes","NO")')
+        scale = sheets["Scale"]
+        self.assertEqual([(scale["A%d" % r], scale["B%d" % r])
+                          for r in range(1, 7)],
+                         [("Lower Bound", "Letter"), (0, "F"), (60, "D"),
+                          (70, "C"), (80, "B"), (90, "A")])
+        # Carl's I is forced by an exception; his total gives a C.
+        self.assertEqual(book.Value("Total", "Q6"), "C")
+        self.assertEqual([total.get("R%d" % r) for r in range(4, 9)],
+                         [None, None, "I", None, None])
+        # Bob's midterm is excluded: his weights are not those of the
+        # configuration, and they are coloured.
+        self.assertEqual(total["I5"], 0)
+        self.assertEqual([fills["Total"][c] for c in ("I5", "J5", "K5")],
+                         [YELLOW]*3)
+        self.assertEqual([fills["Total"][c] for c in ("L5", "I4", "K8")],
+                         [None]*3)
+
+        # The sheet of a category: the scores as the file has them
+        # below their maxima, and each as a percent of its maximum.
+        hw = sheets["homework"]
+        self.assertEqual(hw["A1"], "Homework, from homework-pearson.csv")
+        self.assertEqual(
+            [hw[c + "3"] for c in "ABCDEFGHIJKLMNO"],
+            ["Last Name", "First Name", "ID", "Section", "Score By Formula",
+             "Score By Grader", "Difference", "Lowest Dropped", "Remark",
+             "HW 1", "HW 2", "HW 3", "HW 1 %", "HW 2 %", "HW 3 %"])
+        self.assertEqual([hw[c + "2"] for c in "IJKL"],
+                         ["Maximum", 10, 10, 20])
+        self.assertEqual([hw[c + "5"] for c in "JKL"], [5, 0, 10])
+        self.assertEqual(hw["M5"], "IF(ISNUMBER(J5),J5/J$2*100,0)")
+        # The score is the mean of the percents.  Section 1 drops the
+        # lowest homework, section 2 none.
+        self.assertEqual(hw["E4"], "IF(COUNT(M4:O4)>1,(SUM(M4:O4)"
+                                   "-SMALL(M4:O4,1))/(COUNT(M4:O4)-1),0)")
+        self.assertEqual(hw["E6"], "IF(COUNT(M6:O6)>0,AVERAGE(M6:O6),0)")
+        self.assertEqual([hw["H%d" % r] for r in range(4, 9)],
+                         [1, 1, 0, 0, 0])
+        self.assertEqual(["%.2f" % book.Value("homework", "E%d" % r)
+                          for r in range(4, 9)],
+                         ["100.00", "50.00", "80.00", "75.00", "100.00"])
+        self.assertEqual(["%.2f" % hw["F%d" % r] for r in range(4, 9)],
+                         ["100.00", "50.00", "80.00", "75.00", "100.00"])
+        self.assertEqual(hw["G5"], "ABS(E5-F5)")
+        self.assertEqual(book.Value("homework", "G1"), 0)
+        # The dropped score is coloured, as it is and as a percent:
+        # the first of Ann's three 100, Bob's 0.
+        self.assertEqual(sorted(c for c, colour in fills["homework"].items()
+                                if colour == ORANGE),
+                         ["J4", "K5", "M4", "N5"])
+        self.assertEqual(hw["J1"], "Scores as in the file, orange: dropped"
+                                   " as the lowest")
+        # "--" was not assigned to Dana and is ignored, which an empty
+        # text does in the formula.  Eve's HW 3, empty in the file, is
+        # left out by an exception.
+        self.assertEqual(hw["K7"], "--")
+        self.assertEqual(hw["N7"], 'IF(ISNUMBER(K7),K7/K$2*100,"")')
+        self.assertNotIn("L8", hw)
+        self.assertEqual(hw["O8"], "left out")
+        # A category of one item: no colour is explained.
+        midterm = sheets["midterm"]
+        self.assertEqual(midterm["E4"], "IF(COUNT(K4)>0,AVERAGE(K4),0)")
+        self.assertEqual(midterm["J1"], "Scores as in the file")
+        self.assertEqual(midterm["I5"], "does not count for this student")
+        self.assertNotIn("I4", midterm)
+        # Dana's lab is set by an exception: a number, not a formula.
+        lab = sheets["lab"]
+        self.assertEqual((lab["E7"], lab["I7"], lab["J7"]),
+                         (92, "set by an exception", 80))
+        self.assertNotIsInstance(lab["E7"], Formula)
+        # Bob is not in the file of the bonus and has a 0.
+        bonus = sheets["bonus"]
+        self.assertEqual(bonus["I5"], "not in the file")
+        self.assertNotIn("J5", bonus)
+        self.assertEqual(book.Value("bonus", "E5"), 0)
+
+        # A score changed in the workbook changes the total and the
+        # letter.  With 1 point of 4 in the midterm Ann has
+        # 101 - 30*0.75 = 78.5, which rounds to 79, a C.
+        midterm["J4"] = 1.0
+        book = Calculator(sheets)
+        self.assertAlmostEqual(book.Value("Total", "M4"), 78.5)
+        self.assertEqual(book.Value("Total", "S4"), "C")
+        self.assertEqual(book.Value("Total", "U4"), "NO")
+        self.assertAlmostEqual(book.Value("Total", "O1"), 22.5)
+        self.assertEqual(book.Value("Total", "U1"), 1)
+        # The row of the names has the buttons that sort and filter
+        # the students, and stays in view with the rows above it.
+        with zipfile.ZipFile(self.File("grades.xlsx")) as archive:
+            xml = [archive.read("xl/worksheets/sheet%d.xml" % n).decode()
+                   for n in (1, 3, 6)]
+        self.assertIn('<autoFilter ref="A3:V8"/>', xml[0])
+        self.assertIn('ySplit="3" topLeftCell="E4"', xml[0])
+        self.assertIn('<autoFilter ref="A3:O8"/>', xml[1])
+        self.assertIn('ySplit="3" topLeftCell="F4"', xml[1])
+        self.assertNotIn("autoFilter", xml[2])
+        # The same grades give the same file.
+        with open(self.File("grades.xlsx"), "rb") as f: first = f.read()
+        self.Course("course.yaml")
+        with open(self.File("grades.xlsx"), "rb") as f:
+            self.assertEqual(f.read(), first)
+
+    def test_excel_sheets_of_sections(self):
+        # Sections that are scored on different items have a sheet
+        # each.  The items that an exception adds from the file of
+        # another section come after those of the file, with that
+        # section in their name.  Ann, of section 1, has her three
+        # scores of section 2 added; Carl, of section 2, is not in the
+        # file of his section and has "Q 1" of section 1 added.
+        self.Clickers(
+            "  - student: 'Alpha, Ann'\n"
+            "    note: 'Moved from section 2'\n"
+            "    add: {clickers: {2: 'Q *'}}\n"
+            "  - student: %s\n"
+            "    add: {clickers: {1: ['Q 1']}}\n" % CARL)
+        with open(self.File("clickers.yaml"), "a") as f:
+            f.write("excel: grades.xlsx\n")
+        self.Course("clickers.yaml")
+        sheets, fills, book = self.Workbook()
+        self.assertEqual(list(sheets),
+                         ["Total", "clickers 01", "clickers 02", "Scale"])
+        one, two = sheets["clickers 01"], sheets["clickers 02"]
+        self.assertEqual(one["A1"], "clickers, from cq-1.csv")
+        self.assertEqual(
+            [one.get(c + "3") for c in "JKLMNOPQRST"],
+            ["Q 1", "Q 2", "Q 1 (section 02)", "Q 2 (section 02)",
+             "Q 3 (section 02)", "Q 1 %", "Q 2 %", "Q 1 (section 02) %",
+             "Q 2 (section 02) %", "Q 3 (section 02) %", None])
+        self.assertEqual([one["C4"], one["C5"]], [float(ANN), float(BOB)])
+        # Ann: the lowest of her five scores is dropped, the first 0 of
+        # section 2.  Bob has no added item.
+        self.assertEqual([one.get(c + "4") for c in "JKLMN"],
+                         [100, 100, 0, 100, 0])
+        self.assertEqual([one.get(c + "5") for c in "JKLMNQRS"],
+                         [50, 0, None, None, None, None, None, None])
+        self.assertEqual(one["E4"], "IF(COUNT(O4:S4)>1,(SUM(O4:S4)"
+                                    "-SMALL(O4:S4,1))/(COUNT(O4:S4)-1),0)")
+        self.assertEqual(sorted(c for c, colour in fills["clickers 01"].items()
+                                if colour == ORANGE),
+                         ["K5", "L4", "P5", "Q4"])
+        # Carl is not in the file of section 2: a 0 in its three
+        # questions, then the added one.
+        self.assertEqual(
+            [two.get(c + "3") for c in "JKLMNOPQR"],
+            ["Q 1", "Q 2", "Q 3", "Q 1 (section 01)", "Q 1 %", "Q 2 %",
+             "Q 3 %", "Q 1 (section 01) %", None])
+        self.assertEqual([two["C%d" % r] for r in (4, 5, 6)],
+                         [float(CARL), float(DANA), float(EVE)])
+        self.assertEqual(two["I4"], "not in the file")
+        self.assertEqual([two.get(c + "4") for c in "JKLM"],
+                         [None, None, None, 100])
+        self.assertEqual(two["N4"], "IF(ISNUMBER(J4),J4/J$2*100,0)")
+        self.assertEqual(two["E4"], "IF(COUNT(N4:Q4)>0,AVERAGE(N4:Q4),0)")
+        self.assertEqual([two.get(c + "5") for c in "JKLM"],
+                         [100, 100, 100, None])
+        # The sheet of the total finds every student in the sheet of
+        # their section, and the formulas give the grades.
+        total = sheets["Total"]
+        self.assertEqual(total["E4"],
+                         "VLOOKUP($C4,'clickers 01'!$C$4:$E$5,3,FALSE)")
+        self.assertEqual(total["E6"],
+                         "VLOOKUP($C6,'clickers 02'!$C$4:$E$6,3,FALSE)")
+        fields, grades = self.Grades()
+        self.assertEqual([grades[s]["clickers"] for s in
+                          (ANN, BOB, CARL, DANA, EVE)],
+                         ["75.00", "50.00", "25.00", "100.00", "50.00"])
+        for row, sid in enumerate((ANN, BOB, CARL, DANA, EVE), 4):
+            self.assertEqual("%.2f" % book.Value("Total", "E%d" % row),
+                             grades[sid]["clickers"])
+            self.assertEqual("%.2f" % book.Value("Total", "G%d" % row),
+                             grades[sid]["Total"])
+            self.assertEqual(book.Value("Total", "L%d" % row),
+                             grades[sid]["Letter"])
+        self.assertEqual([total[c + "3"] for c in "GHIJKLMNO"],
+                         ["Total By Formula", "Total By Grader", "Difference",
+                          "Letter By Total", "Forced Letter",
+                          "Letter By Formula", "Letter By Grader",
+                          "Same Letter", "Notes"])
+        self.assertAlmostEqual(book.Value("Total", "I1"), 0, 9)
+        self.assertEqual(total["N1"], 'COUNTIF(N4:N8,"NO")')
+        self.assertEqual(book.Value("Total", "N1"), 0)
+        for name in ("clickers 01", "clickers 02"):
+            self.assertAlmostEqual(book.Value(name, "G1"), 0, 9)
+
+        # Items left out by an exception read "left out", in the file
+        # of the student and among the added ones: Ann's "Q 1" of both
+        # sections.  No lowest score is dropped for her, so the mean
+        # is that of 100, 100 and 0.  With "missing_student: ignore"
+        # Carl has no item of the file of his section, only the two
+        # added ones.
+        self.Clickers(
+            "  - student: 'Alpha, Ann'\n"
+            "    add: {clickers: {2: ['Q 1', 'Q 2', 'Q 3']}}\n"
+            "    drop: {clickers: ['Q 1']}\n"
+            "    drop_lowest: {clickers: 0}\n"
+            "  - student: %s\n"
+            "    add: {clickers: {1: ['Q ?']}}\n" % CARL,
+            missingStudent="ignore")
+        with open(self.File("clickers.yaml"), "a") as f:
+            f.write("excel: grades.xlsx\n")
+        self.Course("clickers.yaml")
+        sheets, fills, book = self.Workbook()
+        one, two = sheets["clickers 01"], sheets["clickers 02"]
+        self.assertEqual([one.get(c + "4") for c in "JKLMN"],
+                         [100, 100, 0, 100, 0])
+        self.assertEqual([one[c + "4"] for c in "OQ"], ["left out"]*2)
+        self.assertEqual(one["P4"], "IF(ISNUMBER(K4),K4/K$2*100,0)")
+        self.assertEqual(one["E4"], "IF(COUNT(O4:S4)>0,AVERAGE(O4:S4),0)")
+        self.assertEqual((one["H4"], one["H5"]), (0, 1))
+        self.assertEqual(
+            [two.get(c + "3") for c in "JKLMN"],
+            ["Q 1", "Q 2", "Q 3", "Q 1 (section 01)", "Q 2 (section 01)"])
+        self.assertEqual([two.get(c + "4") for c in "IJKLMNOPQ"],
+                         ["not in the file", None, None, None, 100, 50,
+                          None, None, None])
+        self.assertEqual(two["R4"], "IF(ISNUMBER(M4),M4/M$2*100,0)")
+        fields, grades = self.Grades()
+        self.assertEqual([grades[s]["clickers"] for s in
+                          (ANN, BOB, CARL, DANA, EVE)],
+                         ["66.67", "50.00", "75.00", "100.00", "50.00"])
+        for row, sid in enumerate((ANN, BOB, CARL, DANA, EVE), 4):
+            self.assertEqual("%.2f" % book.Value("Total", "E%d" % row),
+                             grades[sid]["clickers"])
+        self.assertAlmostEqual(book.Value("Total", "I1"), 0, 9)
+
+    def test_excel_scale_and_file_name(self):
+        path = self.File("course.yaml")
+        with open(path) as f: text = f.read()
+        scale = ("letter_grades: {A: 90, B: 80, C: 70, D: 60, F: 0}\n"
+                 "round_digits: 0\n")
+        self.assertIn(scale, text)
+        # A scale whose lowest bound is above 0, and no rounding: the
+        # letter is looked up on the total itself, and a total below
+        # the lowest bound has the lowest letter.  Eve's 79.5 is a C,
+        # Bob's 55.71 a D.
+        with open(path, "w") as f:
+            f.write(text.replace(
+                scale, "letter_grades: {A: 90, B: 80, C: 70, D: 60}\n"))
+        self.Course("course.yaml")
+        sheets, fills, book = self.Workbook()
+        total = sheets["Total"]
+        self.assertEqual([total[c + "3"] for c in "OPQRSTU"],
+                         ["Difference", "Letter By Total", "Forced Letter",
+                          "Letter By Formula", "Letter By Grader",
+                          "Same Letter", "Notes"])
+        self.assertEqual(
+            total["P5"], "IF(M5<'Scale'!$A$2,'Scale'!$B$2,LOOKUP(M5,"
+                         "'Scale'!$A$2:$A$5,'Scale'!$B$2:$B$5))")
+        fields, grades = self.Grades()
+        letters = [grades[s]["Letter"] for s in (ANN, BOB, CARL, DANA, EVE)]
+        self.assertEqual(letters, ["A", "D", "I", "D", "C"])
+        self.assertEqual([book.Value("Total", "R%d" % r)
+                          for r in range(4, 9)], letters)
+        self.assertEqual(book.Value("Total", "T1"), 0)
+        self.assertNotIn("D2", sheets["Scale"])
+        # Without a scale the workbook has no letter.
+        with open(path, "w") as f: f.write(text.replace(scale, ""))
+        self.Course("course.yaml")
+        sheets, fills, book = self.Workbook()
+        self.assertEqual(list(sheets),
+                         ["Total", "midterm", "homework", "lab", "bonus"])
+        self.assertEqual([sheets["Total"][c + "3"] for c in "MNOP"],
+                         ["Total By Formula", "Total By Grader",
+                          "Difference", "Notes"])
+        self.assertAlmostEqual(book.Value("Total", "O1"), 0, 9)
+        # The file must be an .xlsx: nothing is written otherwise.
+        for name in ("grades.csv", "grades.xlsx"): os.remove(self.File(name))
+        with open(path, "w") as f:
+            f.write(text.replace("excel: grades.xlsx", "excel: grades.xls"))
+        proc = self.Course("course.yaml", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("'excel' names the Excel file to write, which must end"
+                      " with .xlsx: 'grades.xls' does not",
+                      proc.stdout + proc.stderr)
+        self.assertFalse(os.path.exists(self.File("grades.csv")))
+        self.assertFalse(os.path.exists(self.File("grades.xls")))
 
     def test_brightspace_file(self):
         # The layout that the gradebook of Brightspace imports: the
@@ -664,6 +1692,8 @@ class TestCourseGrader(Workspace):
         self.assertIn("Dry run: no files written", out)
         self.assertFalse(os.path.exists(self.File("grades.csv")))
         self.assertFalse(os.path.exists(self.File("brightspace.csv")))
+        self.assertFalse(os.path.exists(self.File("dropped-homework.csv")))
+        self.assertFalse(os.path.exists(self.File("grades.xlsx")))
         # The lists of students are printed all the same.
         self.assertIn("WRITTEN AS 100 FOR BRIGHTSPACE: 1\n", out)
         self.assertFalse(os.path.exists(self.File("plots")))

@@ -49,6 +49,40 @@ scatter: [[homework, final], [clickers, final], [midterm1, final]]
 # the others.  Leave the line out for no such file.
 brightspace: phy122-2026-grades-brightspace.csv
 
+# "dropped_scores" names the files with the scores that were dropped
+# as the lowest of a category ("drop_lowest"), to be checked against
+# the file of its scores.  Every category with dropped scores has its
+# own file, with the name of the category before the extension:
+#   phy122-2026-dropped-scores-homework.csv
+#   phy122-2026-dropped-scores-clickers.csv
+# One row per dropped score:
+#   Last Name, First Name, ID, Section, Dropped Item (as the file of
+#   the scores names it), Score, Out Of (the maximum of the item)
+# Of equal scores the first one of the file is dropped; a score that
+# the file leaves empty counts as 0.  Leave the line out for no such
+# files.
+dropped_scores: phy122-2026-dropped-scores.csv
+
+# "excel" names an Excel file (.xlsx) with the same grades as
+# formulas, to follow and check the calculation in a spreadsheet,
+# which computes every number itself from the scores:
+#   Total            a row per student: the score of every category,
+#                    the weights, the total as the sum of their
+#                    products, and the letter of the rounded total
+#                    on the scale; a weight that is not the one of
+#                    the configuration is yellow
+#   <category>       a row per student: the scores as the file has
+#                    them, each as a percent of its maximum, and
+#                    their mean without the lowest ones, which are
+#                    orange.  Sections scored on different items have
+#                    a sheet each, as "clickers 01"
+#   Scale            the lower bound of every letter
+# Next to every total, letter and score of a category is the one of
+# this script, and how the two compare.  A score changed in the
+# workbook changes the total and the letter of the formulas.  Leave
+# the line out for no such file.
+excel: phy122-2026-grades.xlsx
+
 # The printout ends with the students that a bump of this many points
 # would move to a higher letter (0 to leave it out).
 near_bound: 0.5
@@ -84,7 +118,8 @@ round_digits: 0
 #   max_row       the label of a row of the file holding the maxima
 #                 (Pearson's "Assigned Points:" row); a column with no
 #                 points is ignored
-#   drop_lowest   how many of the lowest item scores to drop
+#   drop_lowest   how many of the lowest item scores to drop; the files
+#                 named by "dropped_scores" list them
 #   match         how the file names the students: sid, name, email, or
 #                 a list tried in that order (default: every way the
 #                 file supports, id first)
@@ -102,6 +137,9 @@ round_digits: 0
 #                 column, or "section_column" at the top level): another
 #                 file, other columns, another number of drops, ...  A
 #                 section that is not listed keeps the settings above.
+#                 A student is read from the file of their own section
+#                 only; the printout lists the students with scores in
+#                 the file of another section, which do not count
 #   missing_student  "zero" (default) or "ignore" for a student who is
 #                 not in the file at all; "ignore" excludes the category
 #                 for that student and moves its weight to the others
@@ -112,6 +150,12 @@ round_digits: 0
 #                 more, with their total and letter.  An empty cell is
 #                 no missed item; a cell that is not a number stops the
 #                 run with an error
+#   missed_letter the letter grade of the students who missed that many
+#                 or more, whatever their total, e.g. F when missing 3
+#                 labs fails the course.  It must be a letter of
+#                 "letter_grades".  An exception with "letter" goes
+#                 first, and the rule does not apply to a student for
+#                 whom the category is excluded
 #   title         a longer name, for the figures; it is also the name
 #                 of the grade item in the file for Brightspace
 categories:
@@ -143,6 +187,7 @@ categories:
     column: Lab
     missed_column: "Missed Labs"   # the number of labs the student missed
     missed_min: 3                  # the printout lists who missed 3 or more
+    # missed_letter: F             # ... and they get an F in the course
   homework:
     title: Homework
     weight: 12
@@ -200,8 +245,18 @@ aliases:
 #   drop          {category: [items]} leaves out the named items (column
 #                 names, "*" and "?" allowed), e.g. clicker questions of
 #                 a missed lecture or one homework
+#   add           {category: {section: [items]}} also counts the named
+#                 items of the file of another section, for a student
+#                 who moved from one section to another, e.g.
+#                 {clickers: {2: ["Lecture 1", "Lecture 2"]}}.  They
+#                 are averaged with the items of the student's own
+#                 section, and the lowest ones are dropped among all of
+#                 them.  Use "drop" for the items of the own section
+#                 from before the move, which count as 0 otherwise
 #   set           {category: score} sets a score (in percent) by hand
-#   letter        forces the letter grade (I, F, ...)
+#   letter        forces the letter grade (I, F, ...).  The printout
+#                 lists the students with a letter that is not in
+#                 "letter_grades", such as I, with their notes
 # The printout lists the students who have a score of zero in a
 # category other than extra credit and no exception here.
 exceptions:

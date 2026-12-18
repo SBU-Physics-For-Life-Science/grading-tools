@@ -7,6 +7,8 @@
 roster: roster.csv
 output: grades.csv
 brightspace: brightspace.csv
+excel: grades.xlsx
+dropped_scores: dropped.csv
 plots: plots
 plot_prefix: t_
 scatter: [[homework, lab]]

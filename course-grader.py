@@ -21,6 +21,7 @@ import math
 import os.path
 import re
 import sys
+import zipfile
 
 parser = argparse.ArgumentParser(
     description="Combine the category scores of a course into total grades")
@@ -373,14 +374,21 @@ class ScoreTable:
         # "missed_column" names a column of the file that holds the
         # number of items (labs, ...) that the student missed; the
         # students with "missed_min" or more are listed in the printout.
+        # With "missed_letter" they also get that letter grade, whatever
+        # their total.
         spec = self.spec
         self.missedColumn = spec.get("missed_column")
+        self.missedLetter = None
         if self.missedColumn is None:
-            if spec.get("missed_min") is not None:
-                raise RuntimeError(
-                    "Category %s has 'missed_min' but no 'missed_column', the"
-                    " column with the number of missed items" % self.name)
+            for key in ("missed_min", "missed_letter"):
+                if spec.get(key) is not None:
+                    raise RuntimeError(
+                        "Category %s has '%s' but no 'missed_column', the"
+                        " column with the number of missed items"
+                        % (self.name, key))
             return
+        if spec.get("missed_letter") is not None:
+            self.missedLetter = str(spec["missed_letter"]).strip()
         self.missedColumn = str(self.missedColumn)
         if self.missedColumn not in self.fields:
             raise RuntimeError("No column '%s' in %s for the 'missed_column'"
@@ -458,14 +466,17 @@ class ScoreTable:
                     continue
                 self.index[m][k] = row
 
-    def Lookup(self, student):
+    def Lookup(self, student, mark=True):
+        # The row of a student, None for a student who is not in the
+        # file.  The row is marked as matched to somebody on the roster
+        # unless "mark" is false, as for the file of another section.
         for m in self.match:
             keys = [student["SID"]] if m == "sid" \
                 else [student["NAME"]] + student.get("ALIASES", [])
             for key in keys:
                 row = self.index[m].get(key)
                 if row is not None:
-                    row["_used"] = True
+                    if mark: row["_used"] = True
                     return row
         return None
 
@@ -496,22 +507,52 @@ class ScoreTable:
 # patterns) and dropping the lowest ones.  Returns the score (None if
 # the student is not in the file) and the list of items used, for the
 # detailed breakdown.
+#
+# "added" holds the items of the files of other sections that an
+# exception counts for this student too: (section, settings, row,
+# items) for every such file.  They are scored like the student's own
+# items, each by the settings of its file, and the lowest ones are
+# dropped among all of them.  In the breakdown their name ends with
+# the section, as in "Lecture 3 (section 02)".  A student with added
+# items who is not in the file of their own section has a 0 in every
+# item of it, or none of its items with missingStudent "ignore".
+def ItemValue(name, cell, maximum, missingItem, notAssigned):
+    # One item as (name, value, maximum, percent).  The percent is None
+    # for an item that does not count: an empty cell that is ignored,
+    # or an item that was not assigned to the student.
+    v = ParseNumber(cell)
+    if v is None:
+        if missingItem == "ignore" or (
+                notAssigned == "ignore" and NotAssigned(cell)):
+            return (name, None, maximum, None)
+        v = 0.0
+    return (name, v, maximum, 100.0*v/maximum)
+
 def CategoryScore(table, student, dropLowest, missingItem, dropItems=(),
-                  notAssigned="ignore"):
+                  notAssigned="ignore", added=(), missingStudent="zero"):
     row = table.Lookup(student)
-    if row is None: return None, list()
+    if row is None:
+        if not added: return None, list()
+        if missingStudent != "ignore": row = dict()
+    def Named(column):
+        return any(fnmatch.fnmatchcase(column, d) for d in dropItems)
     values = list()
-    for column, maximum in table.items:
-        if any(fnmatch.fnmatchcase(column, d) for d in dropItems):
+    for column, maximum in (table.items if row is not None else ()):
+        if Named(column):
             values.append((column, ParseNumber(row.get(column)), maximum, None))
-            continue
-        v = ParseNumber(row.get(column))
-        if v is None:
-            if missingItem == "ignore" or (
-                    notAssigned == "ignore" and NotAssigned(row.get(column))):
-                values.append((column, None, maximum, None)); continue
-            v = 0.0
-        values.append((column, v, maximum, 100.0*v/maximum))
+        else:
+            values.append(ItemValue(column, row.get(column), maximum,
+                                    missingItem, notAssigned))
+    for section, spec, otherRow, items in added:
+        for column, maximum in items:
+            name = "%s (section %s)" % (column, section)
+            if Named(column):
+                values.append((name, ParseNumber(otherRow.get(column)),
+                               maximum, None))
+            else:
+                values.append(ItemValue(name, otherRow.get(column), maximum,
+                                        spec["missing_item"],
+                                        spec["not_assigned"]))
     scored = [v for v in values if v[3] is not None]
     scored.sort(key=lambda v: v[3])
     dropped = scored[:dropLowest] if dropLowest > 0 else list()
@@ -520,6 +561,189 @@ def CategoryScore(table, student, dropLowest, missingItem, dropItems=(),
     detail = [(c, v, m, p, (c, v, m, p) in dropped or p is None and v is not None)
               for c, v, m, p in values]
     return score, detail
+
+###########################################################
+# A writer of Excel workbooks (.xlsx), for the "excel" output.  Only
+# the standard library is needed: such a file is a zip archive of XML
+# files.  A sheet holds numbers, texts and formulas by (row, column),
+# both counted from 0, each with one of the styles below.  No result
+# is stored for a formula: the spreadsheet program computes it when
+# it opens the file.
+class Formula(str):
+    # The text of a formula, without the "=" in front.
+    pass
+
+# The styles of the cells: as it comes; a name of a column; two
+# decimals; a score dropped as the lowest, with two decimals or as it
+# comes; six decimals; a weight that is not the one of the
+# configuration; a remark; the number of a section, as "01".
+STYLES = ["plain", "head", "fixed", "fixedDropped", "dropped",
+          "difference", "changed", "muted", "section"]
+STYLES_XML = (
+    '<numFmts count="2">'
+    '<numFmt numFmtId="164" formatCode="0.000000"/>'
+    '<numFmt numFmtId="165" formatCode="00"/></numFmts>'
+    '<fonts count="3">'
+    '<font><sz val="11"/><name val="Calibri"/></font>'
+    '<font><b/><sz val="11"/><name val="Calibri"/></font>'
+    '<font><i/><sz val="11"/><color rgb="FF7F7F7F"/><name val="Calibri"/>'
+    '</font></fonts>'
+    '<fills count="5">'
+    '<fill><patternFill patternType="none"/></fill>'
+    '<fill><patternFill patternType="gray125"/></fill>'
+    + "".join('<fill><patternFill patternType="solid"><fgColor rgb="%s"/>'
+              '<bgColor indexed="64"/></patternFill></fill>' % colour
+              for colour in ("FFE7E6E6", "FFF8CBAD", "FFFFF2CC"))
+    + '</fills>'
+    '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/>'
+    '</border></borders>'
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0"'
+    ' borderId="0"/></cellStyleXfs>'
+    '<cellXfs count="9">' + "".join(
+        '<xf numFmtId="%d" fontId="%d" fillId="%d" borderId="0" xfId="0"'
+        ' applyNumberFormat="1" applyFont="1" applyFill="1"/>' % xf
+        for xf in ((0, 0, 0), (0, 1, 2), (2, 0, 0), (2, 0, 3), (0, 0, 3),
+                   (164, 0, 0), (0, 0, 4), (0, 2, 0), (165, 0, 0)))
+    + '</cellXfs>'
+    '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/>'
+    '</cellStyles>')
+
+class Sheet:
+    # "widths" gives the width of a column, in characters.  "freeze"
+    # is the number of rows and of columns that stay in view when the
+    # sheet is scrolled.  "filter" is a range of cells, as "A3:V8":
+    # its first row gets the buttons that sort and filter the rows
+    # below it, and nothing outside the range is moved.
+    def __init__(self, name):
+        self.name = name
+        self.cells = dict()
+        self.widths = dict()
+        self.freeze = None
+        self.filter = None
+
+    def Set(self, row, column, value, style="plain"):
+        # An empty cell is kept only for its style.
+        if value is None or value == "":
+            if style == "plain": return
+            value = None
+        self.cells[(row, column)] = (value, style)
+
+def CellName(row, column, fixed=""):
+    # The name of a cell in a formula: E4 for row 3 and column 4.
+    # "fixed" holds "r" and "c" for the row and the column that stay
+    # the same when the formula is copied to another cell: E$4, $E4,
+    # $E$4.
+    return "%s%s%s%d" % ("$" if "c" in fixed else "", ColumnLetters(column),
+                         "$" if "r" in fixed else "", row + 1)
+
+def SheetReference(name):
+    # The name of a sheet in front of a cell of it: 'clickers 01'!
+    return "'%s'!" % name.replace("'", "''")
+
+def XmlText(text):
+    # A text as an XML file holds it.  The control characters, which
+    # XML does not allow, are left out.
+    text = re.sub("[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(text))
+    return text.replace("&", "&amp;").replace("<", "&lt;") \
+               .replace(">", "&gt;").replace('"', "&quot;")
+
+def SheetXml(sheet, selected):
+    out = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+           '<worksheet xmlns="http://schemas.openxmlformats.org/'
+           'spreadsheetml/2006/main"><sheetViews><sheetView%s'
+           ' workbookViewId="0">' % (' tabSelected="1"' if selected else "")]
+    if sheet.freeze:
+        rows, columns = sheet.freeze
+        out.append('<pane xSplit="%d" ySplit="%d" topLeftCell="%s"'
+                   ' activePane="bottomRight" state="frozen"/>'
+                   '<selection pane="topRight" activeCell="%s" sqref="%s"/>'
+                   '<selection pane="bottomLeft" activeCell="%s" sqref="%s"/>'
+                   '<selection pane="bottomRight"/>' % (
+                       columns, rows, CellName(rows, columns),
+                       CellName(0, columns), CellName(0, columns),
+                       CellName(rows, 0), CellName(rows, 0)))
+    out.append("</sheetView></sheetViews>")
+    if sheet.widths:
+        out.append("<cols>%s</cols>" % "".join(
+            '<col min="%d" max="%d" width="%g" customWidth="1"/>'
+            % (column + 1, column + 1, sheet.widths[column])
+            for column in sorted(sheet.widths)))
+    out.append("<sheetData>")
+    rows = dict()
+    for (row, column), cell in sheet.cells.items():
+        rows.setdefault(row, dict())[column] = cell
+    for row in sorted(rows):
+        out.append('<row r="%d">' % (row + 1))
+        for column in sorted(rows[row]):
+            value, style = rows[row][column]
+            cell = '<c r="%s"' % CellName(row, column)
+            if style != "plain": cell += ' s="%d"' % STYLES.index(style)
+            if value is None:
+                cell += "/>"
+            elif isinstance(value, Formula):
+                cell += "><f>%s</f></c>" % XmlText(value)
+            elif isinstance(value, (int, float)) and math.isfinite(value):
+                cell += "><v>%r</v></c>" % value
+            else:
+                cell += (' t="inlineStr"><is><t xml:space="preserve">%s</t>'
+                         '</is></c>' % XmlText(value))
+            out.append(cell)
+        out.append("</row>")
+    out.append("</sheetData>")
+    if sheet.filter: out.append('<autoFilter ref="%s"/>' % sheet.filter)
+    out.append("</worksheet>")
+    return "".join(out)
+
+def WriteWorkbook(path, sheets):
+    package = "http://schemas.openxmlformats.org/package/2006/"
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    office = ("http://schemas.openxmlformats.org/officeDocument/2006/"
+              "relationships")
+    kind = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+    numbers = range(1, len(sheets) + 1)
+    files = [
+        ("[Content_Types].xml",
+         '<Types xmlns="%scontent-types"><Default Extension="rels"'
+         ' ContentType="application/vnd.openxmlformats-package.'
+         'relationships+xml"/><Default Extension="xml"'
+         ' ContentType="application/xml"/><Override'
+         ' PartName="/xl/workbook.xml" ContentType="%ssheet.main+xml"/>'
+         '<Override PartName="/xl/styles.xml" ContentType="%sstyles+xml"/>'
+         '%s</Types>' % (package, kind, kind, "".join(
+             '<Override PartName="/xl/worksheets/sheet%d.xml"'
+             ' ContentType="%sworksheet+xml"/>' % (n, kind) for n in numbers))),
+        ("_rels/.rels",
+         '<Relationships xmlns="%srelationships"><Relationship Id="rId1"'
+         ' Type="%s/officeDocument" Target="xl/workbook.xml"/>'
+         '</Relationships>' % (package, office)),
+        ("xl/workbook.xml",
+         '<workbook xmlns="%s" xmlns:r="%s"><bookViews><workbookView/>'
+         '</bookViews><sheets>%s</sheets><calcPr calcId="124519"'
+         ' fullCalcOnLoad="1"/></workbook>' % (main, office, "".join(
+             '<sheet name="%s" sheetId="%d" r:id="rId%d"/>'
+             % (XmlText(sheet.name), n, n)
+             for n, sheet in zip(numbers, sheets)))),
+        ("xl/_rels/workbook.xml.rels",
+         '<Relationships xmlns="%srelationships">%s<Relationship Id="rId%d"'
+         ' Type="%s/styles" Target="styles.xml"/></Relationships>' % (
+             package, "".join(
+                 '<Relationship Id="rId%d" Type="%s/worksheet"'
+                 ' Target="worksheets/sheet%d.xml"/>' % (n, office, n)
+                 for n in numbers), len(sheets) + 1, office)),
+        ("xl/styles.xml",
+         '<styleSheet xmlns="%s">%s</styleSheet>' % (main, STYLES_XML))]
+    declaration = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    files = [(name, declaration + text) for name, text in files]
+    files += [("xl/worksheets/sheet%d.xml" % n, SheetXml(sheet, n == 1))
+              for n, sheet in zip(numbers, sheets)]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text in files:
+            # The same date in every file, so that the same grades give
+            # the same workbook, byte for byte.
+            entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.external_attr = 0o644 << 16
+            archive.writestr(entry, text.encode("utf-8"))
 
 ###########################################################
 # The main code begins here.
@@ -583,11 +807,18 @@ for name, spec in config["categories"].items():
         raise RuntimeError("Category %s has sections but the roster has no"
                            " '%s' column" % (name, sectionColumn))
 
-def SpecFor(name, student):
-    # The settings and the score table of a category for one student.
+# The section of a roster student and the way its number is printed
+# ("01").
+def Section(student):
     section = str(student["row"].get(sectionColumn, "")).strip()
     if section.endswith(".0"): section = section[:-2]
-    return tables[name].get(section) or tables[name][None]
+    return section
+def SectionNumber(section):
+    return "%02d" % int(section) if section.isdigit() else section
+
+def SpecFor(name, student):
+    # The settings and the score table of a category for one student.
+    return tables[name].get(Section(student)) or tables[name][None]
 weights = {c: float(config["categories"][c]["weight"]) for c in categories}
 regular = [c for c in categories if not config["categories"][c]["extra_credit"]]
 bonus = [c for c in categories if config["categories"][c]["extra_credit"]]
@@ -632,20 +863,38 @@ if brightspace:
                 " 'Letter' are the items of the total and of the letter)"
                 % (items.count(name), name))
 
-# The exceptions, keyed by student id.
+# The workbook of "excel" is an .xlsx file: a spreadsheet program does
+# not open a workbook that has another extension.
+excel = config.get("excel")
+if excel and not str(excel).lower().endswith(".xlsx"):
+    raise RuntimeError("'excel' names the Excel file to write, which must"
+                       " end with .xlsx: '%s' does not" % excel)
+
+# The exceptions, keyed by student id.  addedItems holds the items of
+# the files of other sections that the exceptions count with "add", as
+# (student id, category, file, column).
 exceptions = dict()
+addedItems = set()
+rosterSections = sorted({Section(s) for s in roster.student})
 for e in config.get("exceptions", None) or list():
     student = roster.Find(e.get("student", ""))
     if student is None:
         raise RuntimeError("Exception for unknown student %r" % e.get("student"))
     for key in e:
         if key not in ("student", "note", "exclude", "redistribute",
-                       "drop_lowest", "drop", "set", "letter"):
+                       "drop_lowest", "drop", "add", "set", "letter"):
             raise RuntimeError("Unknown key '%s' in the exception for %s"
                                % (key, e["student"]))
+    add = e.get("add") or {}
+    if not isinstance(add, dict) or not all(
+            isinstance(wanted, dict) and wanted for wanted in add.values()):
+        raise RuntimeError(
+            "'add' in the exception for %s must name the items of a section"
+            " for a category, as {clickers: {2: [\"Lecture 1\"]}}"
+            % e["student"])
     for c in (e.get("exclude") or []) + list((e.get("drop_lowest") or {})) \
             + list((e.get("set") or {})) + list(e.get("redistribute") or []) \
-            + list((e.get("drop") or {})):
+            + list((e.get("drop") or {})) + list(add):
         if c not in categories:
             raise RuntimeError("Unknown category '%s' in the exception for %s"
                                % (c, e["student"]))
@@ -658,12 +907,66 @@ for e in config.get("exceptions", None) or list():
             if not any(fnmatch.fnmatchcase(column, item) for column in columns):
                 raise RuntimeError("No item '%s' in %s for the exception for %s"
                                    % (item, c, e["student"]))
+    # "add" counts items of the file of another section for a student
+    # who moved from one section to another.  Every section named is
+    # replaced by what the scoring needs: the number of the section,
+    # its settings, the row of the student in its file and the items
+    # as (column, maximum).
+    for c, wanted in add.items():
+        ownTable = SpecFor(c, student)[1]
+        sources = list()
+        for section, items in wanted.items():
+            number = SectionNumber(str(section).strip())
+            where = "The exception for %s adds %s items of section %s" % (
+                e["student"], c, number)
+            known = [s for s in rosterSections if SectionNumber(s) == number]
+            if not known:
+                raise RuntimeError("%s, but the roster has no student of"
+                                   " that section" % where)
+            spec, table = tables[c].get(known[0]) or tables[c][None]
+            if table is ownTable:
+                raise RuntimeError("%s, which are those of the student's own"
+                                   " section and count already" % where)
+            row = table.Lookup(student)
+            if row is None:
+                raise RuntimeError("%s, but the student is not in %s"
+                                   % (where, os.path.basename(table.path)))
+            if isinstance(items, str): items = [items]
+            columns = list()
+            for item in [str(i) for i in items or list()]:
+                matched = [(column, maximum) for column, maximum in table.items
+                           if fnmatch.fnmatchcase(column, item)]
+                if not matched:
+                    raise RuntimeError("%s, but there is no item '%s' in %s"
+                                       % (where, item,
+                                          os.path.basename(table.path)))
+                columns += [m for m in matched if m not in columns]
+            if not columns:
+                raise RuntimeError("%s, but names none" % where)
+            for column, maximum in columns:
+                key = (student["SID"], c, table.path, column)
+                if key in addedItems or (
+                        table.path == ownTable.path
+                        and column in [x for x, m in ownTable.items]):
+                    raise RuntimeError("%s, but '%s' would count twice"
+                                       % (where, column))
+                addedItems.add(key)
+            sources.append((number, spec, row, columns))
+        e["add"][c] = sources
     exceptions.setdefault(student["SID"], list()).append(e)
 
 # The letter grades: lower bound of the total for each letter.
 letterGrades = config.get("letter_grades") or dict()
 letters = sorted(letterGrades.items(), key=lambda kv: -float(kv[1]))
 roundDigits = config.get("round_digits", None)
+for c in categories:
+    for sp, table in tables[c].values():
+        if table.missedLetter is not None \
+                and table.missedLetter not in [str(l) for l, b in letters]:
+            raise RuntimeError(
+                "'missed_letter' of %s is '%s', which is not a letter of"
+                " 'letter_grades' (%s)" % (c, table.missedLetter, ", ".join(
+                    str(l) for l, b in letters)))
 
 def RoundHalfUp(x, digits):
     # Like a spreadsheet's ROUND: 84.5 becomes 85 (Python's round gives 84).
@@ -684,12 +987,15 @@ for student in roster.student:
     scores, details, notes, missed = dict(), dict(), list(), list()
     dropLowest = {c: int(SpecFor(c, student)[0]["drop_lowest"]) for c in categories}
     dropItems = {c: list() for c in categories}
+    added = {c: list() for c in categories}
     forcedLetter = None
+    missedLetter = None
     excluded, redistribute = list(), None
     for e in excl:
         if e.get("note"): notes.append(e["note"])
         for c, n in (e.get("drop_lowest") or {}).items(): dropLowest[c] = int(n)
         for c, items in (e.get("drop") or {}).items(): dropItems[c] += items
+        for c, sources in (e.get("add") or {}).items(): added[c] += sources
         excluded += e.get("exclude") or []
         if e.get("redistribute"): redistribute = e["redistribute"]
         if e.get("letter"): forcedLetter = str(e["letter"])
@@ -697,7 +1003,8 @@ for student in roster.student:
         spec, table = SpecFor(c, student)
         score, detail = CategoryScore(table, student, dropLowest[c],
                                       spec["missing_item"], dropItems[c],
-                                      spec["not_assigned"])
+                                      spec["not_assigned"], added[c],
+                                      spec["missing_student"])
         if score is None:
             if spec["missing_student"] == "ignore":
                 notes.append("not in %s" % c)
@@ -707,7 +1014,15 @@ for student in roster.student:
         details[c] = detail
         count = table.Missed(student)
         if count is not None and count >= table.missedMin:
-            missed.append(((table.missedColumn, table.missedMin), count))
+            missed.append(((table.missedColumn, table.missedMin,
+                            table.missedLetter), count))
+            # "missed_letter": this many missed items give the letter,
+            # unless the category is excluded for the student.
+            if table.missedLetter and c not in excluded \
+                    and missedLetter is None:
+                missedLetter = (table.missedLetter, "%g %s: letter %s" % (
+                    count, table.missedColumn, table.missedLetter),
+                                missed[-1][0])
     for e in excl:
         for c, v in (e.get("set") or {}).items(): scores[c] = float(v)
     # The weights of this student: the weight of an excluded category
@@ -739,21 +1054,20 @@ for student in roster.student:
         for c in targets: w[c] += moved*w[c]/base
     total = sum(w[c]*scores[c]/100.0 for c in categories)
     totalNoBonus = sum(w[c]*scores[c]/100.0 for c in regular)
+    # A letter forced by an exception goes before the letter of
+    # "missed_letter", which goes before the letter of the total.
+    letterRule = None
+    if forcedLetter is None and missedLetter is not None:
+        forcedLetter = missedLetter[0]
+        notes.append(missedLetter[1])
+        letterRule = missedLetter[2]
     letter = forcedLetter or LetterGrade(total)
     results.append({"student": student, "scores": scores, "weights": w,
                     "details": details, "total": total,
                     "totalNoBonus": totalNoBonus, "letter": letter,
                     "notes": notes, "excluded": excluded, "missed": missed,
-                    "forced": forcedLetter is not None})
-
-# The section of a roster student and the way its number is printed
-# ("01").
-def Section(student):
-    section = str(student["row"].get(sectionColumn, "")).strip()
-    if section.endswith(".0"): section = section[:-2]
-    return section
-def SectionNumber(section):
-    return "%02d" % int(section) if section.isdigit() else section
+                    "forced": forcedLetter is not None,
+                    "letterRule": letterRule, "dropLowest": dropLowest})
 
 # Every list of students in the printout is a table.  Its first row
 # names the columns, which always start with the last name, the first
@@ -883,21 +1197,87 @@ else:
 # name, with "missed_column", a column of its file that holds the number
 # of items the student missed; those with "missed_min" or more are
 # listed.  A student with an exception is listed too, and pointed out.
+# With "missed_letter" these students get that letter, and the list
+# also gives the letter that their total alone would give.  Its title
+# counts those who got the letter: an exception with a letter goes
+# first, and the rule leaves out a student for whom the category is
+# excluded.
 missedLists = dict()
 for c in categories:
     for sp, table in tables[c].values():
         if table.missedColumn is None: continue
-        missedLists.setdefault((table.missedColumn, table.missedMin), list())
+        missedLists.setdefault((table.missedColumn, table.missedMin,
+                                table.missedLetter), list())
 for r in results:
     for key, count in r["missed"]: missedLists[key].append((count, r))
-for (column, minimum), rows in missedLists.items():
-    print("STUDENTS WITH %g OR MORE %s: %d"
-          % (minimum, column.upper(), len(rows)))
-    PrintTable(LIST_COLUMNS + [column, "Exception"],
-               [ListCells(r) + ["%g" % count, "yes" if r["student"]["SID"]
-                                in exceptions else "no"]
+for (column, minimum, letter), rows in missedLists.items():
+    title = "STUDENTS WITH %g OR MORE %s: %d" % (
+        minimum, column.upper(), len(rows))
+    if letter:
+        title += ", GIVEN THE LETTER %s: %d" % (letter, sum(
+            1 for count, r in rows
+            if r["letterRule"] == (column, minimum, letter)))
+    print(title)
+    PrintTable(LIST_COLUMNS + [column]
+               + (["Letter By Total"] if letter else list()) + ["Exception"],
+               [ListCells(r) + ["%g" % count]
+                + ([LetterGrade(r["total"])] if letter else list())
+                + ["yes" if r["student"]["SID"] in exceptions else "no"]
                 for count, r in sorted(rows, key=lambda x: -x[1]["total"])],
                right=[4, 6])
+
+# The students with a letter that is not on the scale of
+# "letter_grades", such as the I of an incomplete.  Only an exception
+# gives such a letter, with "letter".  There is a list for every one
+# of these letters, with the letter that the total alone would give
+# and the notes of the student, which say why.
+onScale = dict(letters)
+offScale = dict()
+for r in results:
+    if r["letter"] and r["letter"] not in onScale:
+        offScale.setdefault(r["letter"], list()).append(r)
+for other in sorted(offScale):
+    listed = sorted(offScale[other], key=lambda r: -r["total"])
+    print("STUDENTS WITH THE LETTER %s: %d" % (other, len(listed)))
+    PrintTable(LIST_COLUMNS + (["Letter By Total"] if letters else list())
+               + ["Notes"],
+               [ListCells(r)
+                + ([LetterGrade(r["total"])] if letters else list())
+                + ["; ".join(r["notes"])] for r in listed],
+               right=[4])
+
+# The students with scores in the file of another section.  A category
+# with "sections" may read a different file for every section, and a
+# student is looked up in the file of their own section only: scores
+# that sit in another one do not count, unless an exception counts them
+# with "add".  For every category that reads more than one file these
+# students are listed with that file, how many of its items hold a
+# score above 0 for them that does not count, and the score of the
+# category that counts now.
+for c in categories:
+    if len({table.path for sp, table in tables[c].values()}) < 2: continue
+    rows = list()
+    for r in results:
+        seen = {SpecFor(c, r["student"])[1].path}
+        for sp, table in tables[c].values():
+            if table.path in seen: continue
+            seen.add(table.path)
+            row = table.Lookup(r["student"], mark=False)
+            if row is None: continue
+            sid = r["student"]["SID"]
+            above = sum(1 for column, maximum in table.items
+                        if (ParseNumber(row.get(column)) or 0) > 0
+                        and (sid, c, table.path, column) not in addedItems)
+            if above:
+                rows.append((r, os.path.basename(table.path),
+                             "%d of %d" % (above, len(table.items))))
+    print("STUDENTS WITH %s SCORES IN THE FILE OF ANOTHER SECTION: %d"
+          % (c.upper(), len(rows)))
+    rows.sort(key=lambda x: -x[0]["total"])
+    PrintTable(LIST_COLUMNS + ["File", "Scores Above 0", "Counted Now"],
+               [ListCells(r) + [name, above, "%.2f" % r["scores"][c]]
+                for r, name, above in rows],
+               right=[4, 8])
 
 # The students that a small bump would move to a higher letter.
 nearBound = float(config.get("near_bound", 0.5))
@@ -1024,6 +1404,357 @@ if brightspace:
                     r["letter"].replace("\u2212", "-"), "#"]
             writer.writerow(row)
     print("Brightspace file written to", Path(brightspace))
+
+# The files of the dropped scores: the scores that were dropped as the
+# lowest of a category ("drop_lowest"), to be checked against the file
+# of its scores.  There is a file for every category with dropped
+# scores, named as "dropped_scores" says with the name of the category
+# before the extension: "dropped.csv" gives dropped-homework.csv and
+# dropped-clickers.csv.  A file has one row per dropped score, with
+# the student, the item as the file of the scores names it, the score
+# and the maximum of the item.  The students come in the order of the
+# roster and the items of a student in the order of the file.  The
+# lowest score is the lowest in percent; of equal scores the first of
+# the file is the one dropped, and a score that the file leaves empty
+# counts as 0.  As in the printout, what is not known is written "NA".
+droppedScores = config.get("dropped_scores")
+if droppedScores:
+    root, extension = os.path.splitext(Path(droppedScores))
+    for c in categories:
+        rows = [StudentCells(r["student"]) + [column, "%g" % v, "%g" % m]
+                for r in results
+                for column, v, m, p, dropped in r["details"][c]
+                if dropped and p is not None]
+        if not rows: continue
+        path = "%s-%s%s" % (root, c, extension or ".csv")
+        with io.open(path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(STUDENT_COLUMNS
+                            + ["Dropped Item", "Score", "Out Of"])
+            for row in rows:
+                writer.writerow([str(x).strip() or "NA" for x in row])
+        print("Dropped scores written to", path)
+
+# The workbook of "excel": the grades once more, with formulas, so
+# that the calculation can be followed and checked in a spreadsheet
+# program, which computes them itself from the scores.
+#
+# The first sheet, "Total", has a row per student: the score of every
+# category, the weights used for the student, the total as the sum of
+# their products, its letter looked up on the scale of the sheet
+# "Scale", and the letter that an exception or "missed_letter" gives
+# instead.  Next to the total and to the letter are those of this
+# script, and how they compare.
+#
+# Then comes a sheet per category, again with a row per student: the
+# scores as the file has them, each of them as a percent of its
+# maximum, and the score of the category as the mean of the percents
+# without the lowest ones, next to the score of this script.  A cell
+# without a number counts as 0 or is ignored, as the settings of the
+# category say, and an item that an exception leaves out reads "left
+# out".  The items that an exception adds from the file of another
+# section come after those of the file.  A category whose sections
+# are scored on different items has a sheet for each, as "clickers
+# 01".
+#
+# In every sheet the third row names the columns and the students
+# come below it.  Above it are the maxima of the items (the weights
+# of the configuration in "Total") and the largest difference from
+# this script.  The third row has the buttons that sort and filter
+# the students; "Total" takes the scores from the other sheets by the
+# id of the student, so sorting a sheet changes no total.  A score
+# can be changed in the workbook to see what it does to the total and
+# to the letter.
+def ExcelSheets():
+    HEAD, FIRST = 2, 3
+    names = set()
+    def SheetName(name):
+        # A name that a workbook accepts: at most 31 characters, none
+        # of []:*?/\ and not the name of another sheet.
+        name = re.sub(r"[\[\]:*?/\\]", "_", str(name)).strip("'")[:31] \
+            or "Sheet"
+        unique, count = name, 1
+        while unique.lower() in names:
+            count += 1
+            unique = "%s (%d)" % (name[:31 - len(" (%d)" % count)], count)
+        names.add(unique.lower())
+        return unique
+
+    def PutStudent(sheet, row, student):
+        # The four columns that start every row.  An id or a section
+        # made of digits is written as a number: the spreadsheet
+        # program flags a number that is kept as a text.  The section
+        # is shown with two digits, as in the printout.
+        sid, section = student["SID"], Section(student)
+        sheet.Set(row, 0, student["LASTNAME"])
+        sheet.Set(row, 1, student["FIRSTNAME"])
+        sheet.Set(row, 2, int(sid) if re.fullmatch("[1-9][0-9]{0,14}", sid)
+                  else sid)
+        if re.fullmatch("[0-9]{1,9}", section):
+            sheet.Set(row, 3, int(section), "section")
+        else:
+            sheet.Set(row, 3, section)
+
+    # Where "Total" finds the score of a category for a student: the
+    # columns from the id to the score of the sheet of the category.
+    scores = dict()
+
+    def CategorySheet(sheet, c, members):
+        table = SpecFor(c, members[0]["student"])[1]
+        # The items as (name in the sheet, column of its file,
+        # maximum): those of the file, then those that exceptions add
+        # from the file of another section, named with that section as
+        # in the breakdown of a student.  "other" holds, for such an
+        # item of a student, the cell of that file and what that file
+        # does with a cell without a number.
+        items = [(column, column, maximum) for column, maximum in table.items]
+        own = len(items)
+        other = dict()
+        for r in members:
+            sid = r["student"]["SID"]
+            for e in exceptions.get(sid, list()):
+                for number, spec, row, columns in (e.get("add") or {}).get(
+                        c, list()):
+                    for column, maximum in columns:
+                        item = ("%s (section %s)" % (column, number),
+                                column, maximum)
+                        if item not in items[own:]: items.append(item)
+                        other[(sid, item[0])] = (row.get(column),
+                                                 spec["missing_item"])
+        RAW = 9
+        PERCENT = RAW + len(items)
+        last = FIRST + len(members) - 1
+        anyLowest = False
+        for row, r in enumerate(members, FIRST):
+            student = r["student"]
+            sid = student["SID"]
+            spec, ownTable = SpecFor(c, student)
+            fileRow = ownTable.Lookup(student, mark=False)
+            excepted = exceptions.get(sid, list())
+            leftOut = [d for e in excepted
+                       for d in (e.get("drop") or {}).get(c, list())]
+            counted = {name: (p, dropped)
+                       for name, v, m, p, dropped in r["details"][c]}
+            PutStudent(sheet, row, student)
+            for j, (name, column, maximum) in enumerate(items):
+                if j < own:
+                    text = fileRow.get(column) if fileRow is not None else None
+                    missing = spec["missing_item"]
+                elif (sid, name) in other:
+                    text, missing = other[(sid, name)]
+                else:
+                    continue
+                number = ParseNumber(text)
+                lowest = bool(name in counted and counted[name][1]
+                              and counted[name][0] is not None)
+                anyLowest = anyLowest or lowest
+                # An empty cell that was dropped is coloured too.
+                sheet.Set(row, RAW + j,
+                          (text or "").strip() if number is None else number,
+                          "dropped" if lowest else "plain")
+                # An item that does not count for the student has no
+                # percent: no item of the file counts for somebody who
+                # is not in it.
+                if name not in counted: continue
+                if any(fnmatch.fnmatchcase(column, d) for d in leftOut):
+                    sheet.Set(row, PERCENT + j, "left out", "muted")
+                    continue
+                # A cell without a number is ignored, or counts as 0.
+                cell = CellName(row, RAW + j)
+                otherwise = '""' if counted[name][0] is None \
+                    or missing == "ignore" else "0"
+                sheet.Set(row, PERCENT + j, Formula(
+                    "IF(ISNUMBER(%s),%s/%s*100,%s)" % (
+                        cell, cell, CellName(1, RAW + j, "r"), otherwise)),
+                    "fixedDropped" if lowest else "fixed")
+            # The score: the mean of the percents without the lowest
+            # ones, 0 when no percent is left.
+            dropped = max(r["dropLowest"][c], 0)
+            span = CellName(row, PERCENT)
+            if len(items) > 1:
+                span += ":" + CellName(row, PERCENT + len(items) - 1)
+            remarks = list()
+            if fileRow is None: remarks.append("not in the file")
+            if any(c in (e.get("set") or {}) for e in excepted):
+                sheet.Set(row, 4, r["scores"][c], "fixed")
+                remarks.append("set by an exception")
+            elif dropped:
+                smallest = "".join("-SMALL(%s,%d)" % (span, i)
+                                   for i in range(1, dropped + 1))
+                sheet.Set(row, 4, Formula(
+                    "IF(COUNT(%s)>%d,(SUM(%s)%s)/(COUNT(%s)-%d),0)" % (
+                        span, dropped, span, smallest, span, dropped)),
+                    "fixed")
+            else:
+                sheet.Set(row, 4, Formula("IF(COUNT(%s)>0,AVERAGE(%s),0)"
+                                          % (span, span)), "fixed")
+            if c in r["excluded"]:
+                remarks.append("does not count for this student")
+            sheet.Set(row, 5, r["scores"][c], "fixed")
+            sheet.Set(row, 6, Formula("ABS(%s-%s)" % (
+                CellName(row, 4), CellName(row, 5))), "difference")
+            sheet.Set(row, 7, dropped)
+            sheet.Set(row, 8, "; ".join(remarks))
+            scores[(c, sid)] = "%s%s:%s" % (
+                SheetReference(sheet.name), CellName(FIRST, 2, "rc"),
+                CellName(last, 4, "rc"))
+        for column, (title, width) in enumerate((
+                ("Last Name", 18), ("First Name", 16), ("ID", 12),
+                ("Section", 8), ("Score By Formula", 17),
+                ("Score By Grader", 17), ("Difference", 11),
+                ("Lowest Dropped", 15), ("Remark", 30))):
+            sheet.Set(HEAD, column, title, "head")
+            sheet.widths[column] = width
+        for j, (name, column, maximum) in enumerate(items):
+            sheet.Set(1, RAW + j, maximum)
+            sheet.Set(HEAD, RAW + j, name, "head")
+            sheet.Set(HEAD, PERCENT + j, name + " %", "head")
+            sheet.widths[RAW + j] = sheet.widths[PERCENT + j] = min(
+                max(len(name) + 4, 10), 50)
+        sheet.Set(1, RAW - 1, "Maximum", "muted")
+        sheet.Set(0, 0, "%s, from %s" % (config["categories"][c]["title"],
+                                         os.path.basename(table.path)), "muted")
+        sheet.Set(0, 5, "Largest difference", "muted")
+        sheet.Set(0, 6, Formula("MAX(%s:%s)" % (
+            CellName(FIRST, 6), CellName(last, 6))), "difference")
+        colour = ", orange: dropped as the lowest" if anyLowest else ""
+        sheet.Set(0, RAW, "Scores as in the file" + colour, "muted")
+        sheet.Set(0, PERCENT, "Percent of the maximum" + colour, "muted")
+        sheet.freeze = (FIRST, 5)
+        sheet.filter = "%s:%s" % (CellName(HEAD, 0), CellName(
+            last, PERCENT + len(items) - 1))
+
+    def TotalSheet(sheet, scale):
+        count = len(categories)
+        SCORE, WEIGHT, TOTAL = 4, 4 + count, 4 + 2*count
+        last = FIRST + len(results) - 1
+        titles = ["Last Name", "First Name", "ID", "Section"] + categories \
+            + ["weight " + c for c in categories] \
+            + ["Total By Formula", "Total By Grader", "Difference"]
+        ROUNDED = None
+        if roundDigits is not None:
+            ROUNDED = len(titles)
+            titles.append("Rounded Total")
+        if letters:
+            BY_TOTAL, FORCED, LETTER, GRADER, SAME = range(
+                len(titles), len(titles) + 5)
+            titles += ["Letter By Total", "Forced Letter",
+                       "Letter By Formula", "Letter By Grader", "Same Letter"]
+            # The scale: the bounds and their letters, lowest first.
+            where = SheetReference(scale.name)
+            bounds, marks = ["%s%s:%s" % (where, CellName(1, column, "rc"),
+                                          CellName(len(letters), column, "rc"))
+                             for column in (0, 1)]
+        NOTES = len(titles)
+        titles.append("Notes")
+        for column, title in enumerate(titles):
+            sheet.Set(HEAD, column, title, "head")
+            sheet.widths[column] = max(len(title) + 3, 11)
+        for column, width in ((0, 18), (1, 16), (2, 12), (3, 8), (NOTES, 70)):
+            sheet.widths[column] = width
+        for row, r in enumerate(results, FIRST):
+            student = r["student"]
+            PutStudent(sheet, row, student)
+            for j, c in enumerate(categories):
+                sheet.Set(row, SCORE + j, Formula(
+                    "VLOOKUP(%s,%s,3,FALSE)" % (
+                        CellName(row, 2, "c"), scores[(c, student["SID"])])),
+                    "fixed")
+                sheet.Set(row, WEIGHT + j, r["weights"][c],
+                          "changed" if abs(r["weights"][c] - weights[c]) > 1e-9
+                          else "plain")
+            sheet.Set(row, TOTAL, Formula("(%s)/100" % "+".join(
+                "%s*%s" % (CellName(row, SCORE + j), CellName(row, WEIGHT + j))
+                for j in range(count))), "fixed")
+            sheet.Set(row, TOTAL + 1, r["total"], "fixed")
+            sheet.Set(row, TOTAL + 2, Formula("ABS(%s-%s)" % (
+                CellName(row, TOTAL), CellName(row, TOTAL + 1))), "difference")
+            basis = CellName(row, TOTAL)
+            if ROUNDED is not None:
+                # ROUND rounds a half up, as this script does.
+                sheet.Set(row, ROUNDED, Formula("ROUND(%s,%d)" % (
+                    basis, int(roundDigits))))
+                basis = CellName(row, ROUNDED)
+            if letters:
+                byTotal = "LOOKUP(%s,%s,%s)" % (basis, bounds, marks)
+                if float(letters[-1][1]) > 0:
+                    # A total below the lowest bound has the lowest
+                    # letter, which LOOKUP alone does not give.
+                    byTotal = "IF(%s<%s%s,%s%s,%s)" % (
+                        basis, where, CellName(1, 0, "rc"),
+                        where, CellName(1, 1, "rc"), byTotal)
+                sheet.Set(row, BY_TOTAL, Formula(byTotal))
+                if r["forced"]: sheet.Set(row, FORCED, str(r["letter"]))
+                sheet.Set(row, LETTER, Formula('IF(%s<>"",%s,%s)' % (
+                    CellName(row, FORCED), CellName(row, FORCED),
+                    CellName(row, BY_TOTAL))))
+                sheet.Set(row, GRADER, str(r["letter"]))
+                sheet.Set(row, SAME, Formula('IF(EXACT(%s,%s),"yes","NO")' % (
+                    CellName(row, LETTER), CellName(row, GRADER))))
+            sheet.Set(row, NOTES, "; ".join(r["notes"]))
+        sheet.Set(0, SCORE, "Scores in percent, from the sheets of the"
+                            " categories", "muted")
+        sheet.Set(0, WEIGHT, "Weights, yellow: not the weight of the"
+                             " configuration", "muted")
+        sheet.Set(1, 0, "Weights of the configuration", "muted")
+        for j, c in enumerate(categories):
+            sheet.Set(1, WEIGHT + j, weights[c])
+        sheet.Set(0, TOTAL + 1, "Largest difference", "muted")
+        sheet.Set(0, TOTAL + 2, Formula("MAX(%s:%s)" % (
+            CellName(FIRST, TOTAL + 2), CellName(last, TOTAL + 2))),
+            "difference")
+        if letters:
+            sheet.Set(0, GRADER, "Letters that differ", "muted")
+            sheet.Set(0, SAME, Formula('COUNTIF(%s:%s,"NO")' % (
+                CellName(FIRST, SAME), CellName(last, SAME))))
+        sheet.freeze = (FIRST, 4)
+        sheet.filter = "%s:%s" % (CellName(HEAD, 0), CellName(last, NOTES))
+
+    total = Sheet(SheetName("Total"))
+    scale = Sheet(SheetName("Scale")) if letters else None
+    sheets = [total]
+    def SectionOrder(section):
+        return (not section.isdigit(),
+                int(section) if section.isdigit() else section)
+    def Sections(members):
+        return sorted({Section(r["student"]) for r in members},
+                      key=SectionOrder)
+    for c in categories:
+        # The students who are scored on the same items of the same
+        # file share a sheet.
+        byItems = dict()
+        for r in results:
+            table = SpecFor(c, r["student"])[1]
+            byItems.setdefault((table.path, tuple(table.items)),
+                               list()).append(r)
+        for members in sorted(byItems.values(), key=lambda members: [
+                SectionOrder(s) for s in Sections(members)]):
+            name = c
+            if len(byItems) > 1:
+                name += " " + "+".join(SectionNumber(s)
+                                       for s in Sections(members))
+            sheets.append(Sheet(SheetName(name)))
+            CategorySheet(sheets[-1], c, members)
+    TotalSheet(total, scale)
+    if letters:
+        scale.Set(0, 0, "Lower Bound", "head")
+        scale.Set(0, 1, "Letter", "head")
+        for row, (letter, bound) in enumerate(reversed(letters), 1):
+            scale.Set(row, 0, float(bound))
+            scale.Set(row, 1, str(letter))
+        scale.Set(0, 3, "The letter of a total is the one of the highest"
+                        " bound that it reaches", "muted")
+        if roundDigits is not None:
+            scale.Set(1, 3, "The total is first rounded to %d decimal%s,"
+                            " a half up" % (int(roundDigits), "" if int(
+                                roundDigits) == 1 else "s"), "muted")
+        scale.widths[0] = 14
+        sheets.append(scale)
+    return sheets
+
+if excel:
+    WriteWorkbook(Path(excel), ExcelSheets())
+    print("Excel file written to", Path(excel))
 
 # Histograms of the totals and of every category: one figure each,
 # with a panel for all the students and one per section.

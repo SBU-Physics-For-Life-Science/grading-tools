@@ -125,13 +125,79 @@ names the columns, which always start with `Last Name`, `First Name`,
 row from a file that has only names, the section of somebody who is
 not on the roster.
 
+With `dropped_scores`, CSV files receive the scores that were dropped
+as the lowest of a category (`drop_lowest`), to be checked against
+the file of its scores.  Every category with dropped scores has its
+own file, named as `dropped_scores` says with the name of the
+category before the extension: `dropped.csv` gives
+`dropped-homework.csv` and `dropped-clickers.csv`.  A file has one
+row per dropped score: `Last Name`, `First Name`, `ID`, `Section`,
+`Dropped Item` (the item as the file of the scores names it), `Score`
+and `Out Of` (the maximum of the item).  The lowest score is the
+lowest in percent.  Of equal scores the first one of the file is
+dropped, and a score that the file leaves empty counts as 0.
+
+With `excel`, an Excel file (`.xlsx`) holds the same grades as
+formulas, so that the calculation can be followed and checked in a
+spreadsheet: the program that opens the file computes every number
+itself from the scores.  No Python module is needed to write it.
+
+- The first sheet, `Total`, has a row per student with the score of
+  every category, the weights used for the student, and the total as
+  the sum of the scores times their weights.  The letter is looked up
+  on the scale of the sheet `Scale` for the rounded total, unless an
+  exception or `missed_letter` forces one, which `Forced Letter`
+  holds.  A weight that is not the one of the configuration is yellow.
+- Then comes a sheet per category, with a row per student: the scores
+  as the file has them, each as a percent of its maximum, and the
+  score of the category as the mean of the percents without the lowest
+  ones.  A dropped score is orange.  A cell without a number counts
+  as 0 or is ignored, as the settings of the category say, and an item
+  that an exception leaves out reads `left out`.  The items that an
+  exception adds from the file of another section come after those of
+  the file.  A category whose sections are scored on different items
+  has a sheet for each, such as `clickers 01` and `clickers 69`.
+- Next to every total, letter and score of a category is the one that
+  the script computed (`Total By Grader`, ...), and `Difference` or
+  `Same Letter` compares the two.  The first row of a sheet gives the
+  largest difference of its column, which is 0 but for the last
+  decimals, and the number of letters that differ.
+
+The third row of a sheet names its columns and has the buttons that
+sort and filter the students.  `Total` finds the scores in the other
+sheets by the id of the student, so sorting a sheet changes no total.
+A score that is changed in the workbook changes the total and the
+letter next to those of the script, which shows what a correction
+would do.  The file stores no result for the formulas: a preview that
+does not compute, such as Quick Look, shows their cells empty.
+
 `exceptions` adjust single students: exclude a category and move its
 weight to the other categories (all of them in proportion to their
 weights, only those listed, or new weights given outright for some
 categories), drop more lowest scores, leave out
 particular items such as the clicker questions of a missed lecture,
+count the items that a student has in the file of another section,
 set a score by hand, or force a letter grade.  Every exception carries a note
 that is copied to the results.
+
+A student who moved from one section to another has scores in the
+files of both, and only those of the section on the roster count.
+`add` counts the others too:
+
+```
+exceptions:
+  - student: "Doe, Jane"
+    note: "Moved from section 2 to section 1 after lecture 2"
+    add: {clickers: {2: ["Lecture 1", "Lecture 2"]}}
+    drop: {clickers: ["Lecture 1 - *", "Lecture 2 - *"]}
+```
+
+The items named for section 2 are averaged with the items of the
+student's own section, and the lowest ones are dropped among all of
+them, as many as the student's own section drops.  `drop` leaves out
+the questions that section 1 asked before the move: without it they
+count as 0.  The breakdown of `-s` and the file of the dropped scores
+give an added item with its section, as `Lecture 1 (section 02)`.
 
 The results file repeats the roster columns and adds the score and the
 weight of every category, the total with and without extra credit, the
@@ -189,7 +255,23 @@ and the letter:
   `missed_column` and gives with `missed_min` how many it takes to be
   listed (`missed_column: "Missed Labs"` and `missed_min: 3` list who
   missed 3 labs or more).  A student with an exception is listed too,
-  and marked;
+  and marked.  With `missed_letter: F` these students get an F whatever
+  their total, for a course that a student fails by missing that many
+  labs.  The list then gives the letter that the total alone would
+  give, and the results file has a note such as `4 Missed Labs: letter
+  F`.  A letter forced by an exception goes first, so the title of the
+  list also counts how many got the F;
+- the students with a letter that is not on the scale of
+  `letter_grades`, such as the I of an incomplete, which only an
+  exception gives with `letter`.  There is a list for every such
+  letter.  A row also gives the letter that the total alone would
+  give and the notes of the student, which say why;
+- the students who have scores in the file of another section, for a
+  category whose `sections` read different files.  A student is read
+  from the file of their own section only, so these scores do not
+  count.  The row gives the file, how many of its items hold a score
+  above 0 for the student, and the score of the category that counts
+  now.  The scores that an exception counts with `add` are left out;
 - the students that a bump of `near_bound` points (default 0.5) would
   move to a higher letter;
 - with `brightspace`, the students with a total above 100, which that
