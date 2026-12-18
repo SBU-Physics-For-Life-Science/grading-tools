@@ -205,6 +205,41 @@ def NotAssigned(text):
     # student; such an item is ignored rather than scored 0.
     return text is not None and text.strip() in NOT_ASSIGNED
 
+def ColumnLetters(index):
+    # The name a spreadsheet gives to a column: A for the first one
+    # (index 0), then B, ..., Z, AA, AB, ...
+    letters = ""
+    index += 1
+    while index > 0:
+        index, digit = divmod(index-1, 26)
+        letters = chr(ord("A") + digit) + letters
+    return letters
+
+def CheckHeader(fields, row, path):
+    # Every column must have its own name on the header row: of several
+    # columns with the same name only the last one would be read.  Some
+    # exports write the same word above every score ("Score" for
+    # Mastering Physics, "Response" for Vevox) and the names of the
+    # items on another row; such a file is refused until the names are
+    # on the header row.
+    repeated = list()
+    for name in dict.fromkeys(fields):
+        where = [i for i, f in enumerate(fields) if f == name]
+        if name == "" or len(where) < 2: continue
+        letters = [ColumnLetters(i) for i in where]
+        if len(where) > 2 and where[-1]-where[0] == len(where)-1:
+            letters = [letters[0] + " to " + letters[-1]]
+        elif len(letters) > 4:
+            letters = letters[:4] + ["..."]
+        repeated.append('%d columns "%s" (%s)'
+                        % (len(where), name, ", ".join(letters)))
+    if repeated:
+        raise RuntimeError(
+            "The header row of %s (row %d) names %s: every column needs"
+            " its own name there.  If the names of the items are on"
+            " another row, put them on the header row"
+            % (path, row, " and ".join(repeated)))
+
 ###########################################################
 # The roster: one entry per student with "SID", "LASTNAME", "FIRSTNAME"
 # and the original row, so that the output can repeat its columns.
@@ -277,6 +312,7 @@ class ScoreTable:
             if header is None:
                 raise RuntimeError("No header row found in " + path)
         self.fields = lines[header-1]
+        CheckHeader(self.fields, header, path)
         data = lines[header + spec.get("skip_after_header", 0):]
         self.rows = [dict(zip(self.fields, r)) for r in data if any(r)]
         self.items = self.SelectItems(path)

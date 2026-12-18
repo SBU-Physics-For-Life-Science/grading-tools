@@ -201,6 +201,37 @@ class TestCourseGrader(Workspace):
             "Total", "Total w/o extra credit", "Letter", "Notes"])
         self.assertEqual(sorted(rows), [ANN, BOB, CARL, DANA, EVE])
 
+    def test_repeated_header_name_is_rejected(self):
+        # The header row must give every column its own name.  A file
+        # with "Score" above every score and the names of the items on
+        # another row must stop the run.
+        with open(self.File("scores.csv"), "w", newline="") as f:
+            f.write(",,,HW 1,HW 2,HW 3,HW 4\n"
+                    "First Name,Last Name,Email,Score,Score,Score,Score\n"
+                    "Ann,Alpha,ann.alpha@example.edu,100,50,100,50\n")
+        with open(self.File("scores.yaml"), "w") as f:
+            f.write("roster: roster.csv\n"
+                    "output: grades.csv\n"
+                    "letter_grades: {A: 90, F: 0}\n"
+                    "categories:\n"
+                    "  homework:\n"
+                    "    weight: 100\n"
+                    "    file: scores.csv\n"
+                    "    columns: 'HW *'\n")
+        proc = self.Course("scores.yaml", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('(row 2) names 4 columns "Score" (D to G)',
+                      proc.stdout + proc.stderr)
+        self.assertFalse(os.path.exists(self.File("grades.csv")))
+        # With the names on the header row the file is read.
+        with open(self.File("scores.csv"), "w", newline="") as f:
+            f.write("First Name,Last Name,Email,HW 1,HW 2,HW 3,HW 4\n"
+                    "Ann,Alpha,ann.alpha@example.edu,100,50,100,50\n")
+        self.Course("scores.yaml")
+        fields, rows = self.Grades()
+        self.assertAlmostEqual(float(rows[ANN]["homework"]), 75)
+        self.assertEqual(float(rows[BOB]["homework"]), 0)
+
     def test_category_scores(self):
         self.Course("course.yaml")
         fields, rows = self.Grades()

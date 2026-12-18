@@ -48,7 +48,12 @@ round_digits: 0
 #                 of the 100% and never receives a redistributed weight
 #   file          the CSV with the scores; the header row is found
 #                 automatically, so the lines Pearson or the scanning
-#                 centre write above it need not be removed
+#                 centre write above it need not be removed.  That
+#                 row must give every column its own name: a file
+#                 that repeats one (an export with "Score" above
+#                 every score and the names of the assignments on
+#                 another row) stops the run with an error, until
+#                 the names are put on the header row by hand
 #   column        the one column with the score, or
 #   columns       a glob pattern (or a list of patterns) matching the
 #                 columns with one score per item (homework, lecture, ...)
@@ -63,6 +68,9 @@ round_digits: 0
 #                 file supports, id first)
 #   skip_after_header  rows to skip right after the header (e.g. the row
 #                 of maximum points in a Vevox export)
+#   id_column, last_name_column, first_name_column, email_column
+#                 the columns identifying the students, when the file
+#                 names them unusually ("Student ID #", "Last name")
 #   exclude_columns  pattern(s) of columns to leave out of "columns"
 #   missing_item  "zero" (default) or "ignore" for an item left blank
 #   not_assigned  "ignore" (default) or "zero" for Pearson's "--", an

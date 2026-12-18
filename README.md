@@ -101,8 +101,13 @@ students (id, name or email), and how many of the lowest scores to
 drop.  Score files are read as they come from the scanning centre,
 Pearson, Vevox or `exam-grader.py`: the header row is found
 automatically and Pearson's "Assigned Points:" row can supply the
-maxima.  Students are matched by id when the file has one, otherwise
-by name; `aliases` map a student to a different name used in a file.
+maxima.  The header row must give every column its own name.  A file
+that repeats a name there is refused with an error: some exports of
+Mastering Physics and Vevox write "Score" or "Response" above every
+score and the names of the assignments or questions on another row,
+and these names must first be put on the header row by hand.
+Students are matched by id when the file has one, otherwise by name;
+`aliases` map a student to a different name used in a file.
 A category can have `sections` with different settings for the
 students of each section of the roster: another file, other columns
 or another number of dropped scores.
