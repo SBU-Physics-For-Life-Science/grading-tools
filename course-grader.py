@@ -300,6 +300,7 @@ class Roster:
 class ScoreTable:
     def __init__(self, name, path, spec):
         self.name = name
+        self.path = path
         self.spec = spec
         with io.open(path, "r", encoding="utf-8-sig", errors="ignore",
                      newline="") as f:
@@ -316,6 +317,7 @@ class ScoreTable:
         data = lines[header + spec.get("skip_after_header", 0):]
         self.rows = [dict(zip(self.fields, r)) for r in data if any(r)]
         self.items = self.SelectItems(path)
+        self.SelectMissed(path)
         self.BuildIndex(path)
         print("%-12s %4d rows, %3d score column%s from %s"
               % (name, len(self.rows), len(self.items),
@@ -366,6 +368,48 @@ class ScoreTable:
                 self.name, len(columns)-len(items),
                 "" if len(columns)-len(items) == 1 else "s"))
         return items
+
+    def SelectMissed(self, path):
+        # "missed_column" names a column of the file that holds the
+        # number of items (labs, ...) that the student missed; the
+        # students with "missed_min" or more are listed in the printout.
+        spec = self.spec
+        self.missedColumn = spec.get("missed_column")
+        if self.missedColumn is None:
+            if spec.get("missed_min") is not None:
+                raise RuntimeError(
+                    "Category %s has 'missed_min' but no 'missed_column', the"
+                    " column with the number of missed items" % self.name)
+            return
+        self.missedColumn = str(self.missedColumn)
+        if self.missedColumn not in self.fields:
+            raise RuntimeError("No column '%s' in %s for the 'missed_column'"
+                               " of %s" % (self.missedColumn, path, self.name))
+        try: self.missedMin = float(spec.get("missed_min", 1))
+        except (TypeError, ValueError): self.missedMin = 0.0
+        if not self.missedMin > 0:
+            raise RuntimeError("'missed_min' of %s must be a number above 0,"
+                               " not %r" % (self.name, spec.get("missed_min")))
+
+    def Missed(self, student):
+        # The number of items that a student missed: None without
+        # "missed_column" or for a student who is not in the file.  An
+        # empty cell is 0.  Anything but a number stops the run, so that
+        # a typo cannot keep a student out of the list.
+        if self.missedColumn is None: return None
+        row = self.Lookup(student)
+        if row is None: return None
+        text = row.get(self.missedColumn) or ""
+        if text == "": return 0.0
+        try: value = float(text)
+        except ValueError: value = -1.0
+        if not value >= 0:
+            raise RuntimeError(
+                'The column "%s" of %s holds "%s" for %s %s: a number or an'
+                ' empty cell is expected' % (
+                    self.missedColumn, self.path, text,
+                    student["LASTNAME"], student["FIRSTNAME"]))
+        return value
 
     def BuildIndex(self, path):
         # Index the rows by every way of identifying a student that the
@@ -601,7 +645,7 @@ results = list()
 for student in roster.student:
     sid = student["SID"]
     excl = exceptions.get(sid, list())
-    scores, details, notes = dict(), dict(), list()
+    scores, details, notes, missed = dict(), dict(), list(), list()
     dropLowest = {c: int(SpecFor(c, student)[0]["drop_lowest"]) for c in categories}
     dropItems = {c: list() for c in categories}
     forcedLetter = None
@@ -625,6 +669,9 @@ for student in roster.student:
             score = 0.0
         scores[c] = score
         details[c] = detail
+        count = table.Missed(student)
+        if count is not None and count >= table.missedMin:
+            missed.append(((table.missedColumn, table.missedMin), count))
     for e in excl:
         for c, v in (e.get("set") or {}).items(): scores[c] = float(v)
     # The weights of this student: the weight of an excluded category
@@ -660,7 +707,7 @@ for student in roster.student:
     results.append({"student": student, "scores": scores, "weights": w,
                     "details": details, "total": total,
                     "totalNoBonus": totalNoBonus, "letter": letter,
-                    "notes": notes, "excluded": excluded,
+                    "notes": notes, "excluded": excluded, "missed": missed,
                     "forced": forcedLetter is not None})
 
 # Report what did not match.
@@ -728,6 +775,53 @@ if exceptions:
     print("   %d student%s with exceptions" % (
         len(exceptions), "" if len(exceptions) == 1 else "s"))
 
+# The lists that end the printout have one line per student.  It starts
+# with the name, the id, the number of the section when the roster has
+# several ("01"), the total and the letter.
+sectionTags = dict()
+if len(sections) > 1:
+    sectionTags = {s: "%02d" % int(s) if s.isdigit() else s for s in sections}
+    width = max(len(tag) for tag in sectionTags.values())
+    sectionTags = {s: " %-*s " % (width, tag) for s, tag in sectionTags.items()}
+def StudentLine(r):
+    s = r["student"]
+    return "   %-28s %-10s%s total %6.2f  %-2s" % (
+        "%s %s" % (s["LASTNAME"], s["FIRSTNAME"]), s["SID"],
+        sectionTags.get(Section(s), ""), r["total"], r["letter"])
+
+# The students with a score of zero in a category that counts for them
+# and no exception: a missed exam, a lab never done, ...  They are to
+# be looked at before the grades are final.  Extra credit is left out:
+# a zero there is nothing to look at.
+zeros = list()
+for r in results:
+    if r["student"]["SID"] in exceptions: continue
+    which = [c for c in regular
+             if r["scores"][c] == 0 and c not in r["excluded"]]
+    if which: zeros.append((which, r))
+print("STUDENTS WITH A SCORE OF ZERO AND NO EXCEPTION: %d" % len(zeros))
+for which, r in sorted(zeros, key=lambda x: -x[1]["total"]):
+    print("%s  %s" % (StudentLine(r), ", ".join(which)))
+
+# The students who missed many labs (or other items).  A category can
+# name, with "missed_column", a column of its file that holds the number
+# of items the student missed; those with "missed_min" or more are
+# listed.  A student with an exception is listed too, and pointed out.
+missedLists = dict()
+for c in categories:
+    for sp, table in tables[c].values():
+        if table.missedColumn is None: continue
+        missedLists.setdefault((table.missedColumn, table.missedMin), list())
+for r in results:
+    for key, count in r["missed"]: missedLists[key].append((count, r))
+for (column, minimum), rows in missedLists.items():
+    print("STUDENTS WITH %g OR MORE %s: %d"
+          % (minimum, column.upper(), len(rows)))
+    for count, r in sorted(rows, key=lambda x: -x[1]["total"]):
+        print("%s  missed %g%s" % (
+            StudentLine(r), count,
+            "  (exception)" if r["student"]["SID"] in exceptions else ""))
+
 # The students that a small bump would move to a higher letter.
 nearBound = float(config.get("near_bound", 0.5))
 if letters and nearBound > 0:
@@ -742,10 +836,8 @@ if letters and nearBound > 0:
         near.append((higher, threshold - r["total"], r))
     print("STUDENTS WITHIN %g OF A HIGHER LETTER: %d" % (nearBound, len(near)))
     for higher, needed, r in sorted(near, key=lambda x: -x[2]["total"]):
-        s = r["student"]
-        print("   %-28s %-10s total %6.2f  %-2s -> %-2s needs +%.2f" % (
-            "%s %s" % (s["LASTNAME"], s["FIRSTNAME"]), s["SID"], r["total"],
-            r["letter"], higher, max(needed, 0.0)))
+        print("%s -> %-2s needs +%.2f" % (
+            StudentLine(r), higher, max(needed, 0.0)))
 
 # Detailed breakdown for the requested students.
 for who in options.students:

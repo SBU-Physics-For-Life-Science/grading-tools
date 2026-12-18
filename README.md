@@ -140,8 +140,23 @@ every group (`lettergrades.png`), the mean score of every item of a
 category with several items (`homework-items.png`, ...) and, for the
 pairs of categories listed under `scatter`, one category against the
 other with a point per student (`scatter-homework-final.png`);
-`plot_prefix` goes in front of every figure's name.  The
-printout ends with the students that a bump of `near_bound` points
-(default 0.5) would move to a higher letter.  PyYAML is used when
-installed; otherwise a small built-in reader handles the
-configuration.
+`plot_prefix` goes in front of every figure's name.
+
+The printout ends with lists of students to look at before the grades
+are final.  Every line gives the name, the id, the number of the
+section when the roster has more than one, the total and the letter:
+
+- the students who have a score of zero in a category and no
+  exception, with the categories concerned.  Extra credit is left
+  out;
+- the students who missed many labs, when the lab file has a column
+  with the number of missed labs: the category names it with
+  `missed_column` and gives with `missed_min` how many it takes to be
+  listed (`missed_column: "Missed Labs"` and `missed_min: 3` list who
+  missed 3 labs or more).  A student with an exception is listed too,
+  and marked;
+- the students that a bump of `near_bound` points (default 0.5) would
+  move to a higher letter.
+
+PyYAML is used when installed; otherwise a small built-in reader
+handles the configuration.

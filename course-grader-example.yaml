@@ -83,6 +83,13 @@ round_digits: 0
 #   missing_student  "zero" (default) or "ignore" for a student who is
 #                 not in the file at all; "ignore" excludes the category
 #                 for that student and moves its weight to the others
+#   missed_column a column of the file with the number of items that the
+#                 student missed (the labs not done), and
+#   missed_min    how many it takes to be listed (default 1): the
+#                 printout lists the students who missed that many or
+#                 more, with their total and letter.  An empty cell is
+#                 no missed item; a cell that is not a number stops the
+#                 run with an error
 #   title         a longer name, for the printout
 categories:
   midterm1:
@@ -108,6 +115,8 @@ categories:
     weight: 25
     file: lab-scores.csv           # from lab instructor
     column: Lab
+    missed_column: "Missed Labs"   # the number of labs the student missed
+    missed_min: 3                  # the printout lists who missed 3 or more
   homework:
     title: Homework
     weight: 12
@@ -167,6 +176,8 @@ aliases:
 #                 a missed lecture or one homework
 #   set           {category: score} sets a score (in percent) by hand
 #   letter        forces the letter grade (I, F, ...)
+# The printout lists the students who have a score of zero in a
+# category other than extra credit and no exception here.
 exceptions:
   - student: "Doe Martinez, Jane"
     note: "Missed midterm 2 (excused); weight moved to midterm 1 and homework"

@@ -36,6 +36,9 @@ categories:
     file: lab.csv
     match: name
     column: Lab
+    # The printout lists the students who missed 3 labs or more.
+    missed_column: "Missed Labs"
+    missed_min: 3
   bonus:
     title: Bonus
     weight: 5
