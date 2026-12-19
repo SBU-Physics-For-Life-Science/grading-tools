@@ -5,12 +5,29 @@
 
 # The roster exported from Brightspace (OrgDefinedId, Username, Last
 # Name, First Name, Section) or Blackboard (Student ID, ...).  Every
-# student on it gets a grade.
+# student on it gets a grade.  Its first row names its columns.  The
+# ids and the names of the students are read from the columns called
+#   id           OrgDefinedId, Student ID, STUDENT ID, SID, Student Id,
+#                StudentID or ID
+#   last name    Last Name, LAST NAME, LASTNAME or Last
+#   first name   First Name, FIRST NAME, FIRSTNAME or First
+# "roster_columns" names these columns for a roster that calls them
+# otherwise, with any of "id_column", "last_name_column" and
+# "first_name_column":
+#   roster_columns:
+#     id_column: "Student Number"
+#     last_name_column: Surname
+#     first_name_column: "Given Name"
+# A column named there that the roster does not have stops the run
+# with an error.  The section is not set there: it is read from the
+# column "Section", or from the one that "section_column" names.
 roster: phy122-2026_roster.csv
 
 # The output.  "output" holds the roster columns, the score of every
 # category in percent, the weights used for the student, the totals,
-# the letter and the notes.  "plots" is a folder for the figures:
+# the letter and the notes; when the total is rounded, also the
+# rounded total and the letter without the rounding (see
+# "letter_grades" below).  "plots" is a folder for the figures:
 #   total.png, <category>.png   histograms, a panel for all the
 #                               students and one per section
 #                               ("plot_categories: false" writes only
@@ -42,9 +59,10 @@ scatter: [[homework, final], [clickers, final], [midterm1, final]]
 #   Homework Points Grade <Numeric MaxPoints:100>   the others, in percent
 #   Total Points Grade <Numeric MaxPoints:100>
 #   Letter Text Grade                               A, A-, B+, ...
-# The cell of a category excluded for a student is empty.  A total
-# above 100 (extra credit) is written as 100 in this file only, and
-# the printout lists the students concerned.  An item with the same
+# The cell of a category excluded for a student is empty.  "Total" is
+# the rounded total when the total is rounded.  A total above 100
+# (extra credit) is written as 100 in this file only, and the
+# printout lists the students concerned.  An item with the same
 # name in Brightspace receives the grades, and the import can create
 # the others.  Leave the line out for no such file.
 brightspace: phy122-2026-grades-brightspace.csv
@@ -69,8 +87,9 @@ dropped_scores: phy122-2026-dropped-scores.csv
 #   Total            a row per student: the score of every category,
 #                    the weights, the total as the sum of their
 #                    products, and the letter of the rounded total
-#                    on the scale; a weight that is not the one of
-#                    the configuration is yellow
+#                    on the scale; when the total is rounded, also
+#                    the letter of the total as it is.  A weight that
+#                    is not the one of the configuration is yellow
 #   <category>       a row per student: the scores as the file has
 #                    them, each as a percent of its maximum, and
 #                    their mean without the lowest ones, which are
@@ -84,14 +103,27 @@ dropped_scores: phy122-2026-dropped-scores.csv
 excel: phy122-2026-grades.xlsx
 
 # The printout ends with the students that a bump of this many points
-# would move to a higher letter (0 to leave it out).
+# would move to a higher letter (0 to leave it out).  When the total is
+# rounded the bump counts with the rounding, and the list gives the
+# rounded total too.
 near_bound: 0.5
 
-# Lower bound of the total for every letter.  The total is rounded to
-# "round_digits" decimals before the letter is looked up (leave it out
-# for no rounding).
+# Lower bound of the total for every letter.  The total is rounded
+# before the letter is looked up, a half going up, in one of two ways:
+#   round_digits       to this many decimals: with 0, 89.5 becomes 90
+#   round_significant  to this many significant digits: with 2, 89.5
+#                      becomes 90, 9.47 becomes 9.5 and 104.6 becomes
+#                      100
+# Give one of the two, or none for no rounding.  When the total is
+# rounded both results are kept.  The results file has "Total", which
+# is not rounded, with "Letter Without Rounding", the letter that it
+# would give, and "Rounded Total" with "Letter", the letter of the
+# student.  The Excel file has the same, by formula and as this script
+# has them.  The file for Brightspace has the rounded total.  The
+# printout lists the students whose letter the rounding changes.
 letter_grades: {A: 90, "A−": 82.5, B+: 75, B: 70, "B−": 65, C+: 60, C: 55, "C−": 50, D: 45, F: 0}
 round_digits: 0
+# round_significant: 2             # in place of round_digits
 
 # The categories.  For each one:
 #   weight        in percent of the total; the regular weights should
@@ -123,15 +155,32 @@ round_digits: 0
 #   match         how the file names the students: sid, name, email, or
 #                 a list tried in that order (default: every way the
 #                 file supports, id first)
+#   header_row    the number of the header row, the first row of the
+#                 file being 1 as in a spreadsheet, when it is not
+#                 found automatically.  The header row is taken to be
+#                 the first row with a cell that is a name of an id
+#                 or last name column listed for the roster above, or
+#                 Email, EMAIL, E-mail or Email Address.  "header_row"
+#                 is needed for a file with no such cell, which stops
+#                 the run with "No header row found", and for a file
+#                 with such a cell on a row above its header.  Set
+#                 for the category, it also holds for a section that
+#                 reads another file, unless the section gives its own
 #   skip_after_header  rows to skip right after the header (e.g. the row
 #                 of maximum points in a Vevox export)
 #   id_column, last_name_column, first_name_column, email_column
 #                 the columns identifying the students, when the file
-#                 names them unusually ("Student ID #", "Last name")
+#                 names them unusually ("Student ID #", "Last name").
+#                 A file where none of the id, last name and email
+#                 columns has a known name also needs "header_row"
 #   exclude_columns  pattern(s) of columns to leave out of "columns"
 #   missing_item  "zero" (default) or "ignore" for an item left blank
 #   not_assigned  "ignore" (default) or "zero" for Pearson's "--", an
-#                 item that was not assigned to the student
+#                 item that was not assigned to the student.  At the
+#                 top level, outside the categories, "not_assigned"
+#                 is another setting: the list of the texts that mark
+#                 such an item, in place of "--", as
+#                 not_assigned: ["--", "EX"]
 #   sections      {section: {...}} settings that replace the above for
 #                 the students of a section of the roster (its "Section"
 #                 column, or "section_column" at the top level): another
@@ -225,7 +274,9 @@ categories:
 # Students who appear under another name in some files (Pearson often
 # has a different first name).  A student is given by id or as
 # "Last, First" as on the roster; the alias as "Last, First" as in the
-# file.
+# file.  "names" gives several aliases of a student at once:
+#   - student: 100000002
+#     names: ["Smith, Johnny", "Smith, Jon"]
 aliases:
   - {student: "Doe Martinez, Jane", name: "Doe, Jane"}
   - {student: 100000002, name: "Smith, Johnny"}

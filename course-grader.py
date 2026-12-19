@@ -958,7 +958,22 @@ for e in config.get("exceptions", None) or list():
 # The letter grades: lower bound of the total for each letter.
 letterGrades = config.get("letter_grades") or dict()
 letters = sorted(letterGrades.items(), key=lambda kv: -float(kv[1]))
+# The total is rounded before its letter is looked up: to
+# "round_digits" decimals or to "round_significant" significant digits.
+# With neither it is not rounded.
 roundDigits = config.get("round_digits", None)
+roundSignificant = config.get("round_significant", None)
+if roundDigits is not None and roundSignificant is not None:
+    raise RuntimeError("The total is rounded with 'round_digits' (decimals)"
+                       " or with 'round_significant' (significant digits):"
+                       " give one of the two, not both")
+if roundSignificant is not None and (
+        isinstance(roundSignificant, bool)
+        or not isinstance(roundSignificant, int) or roundSignificant < 1):
+    raise RuntimeError("'round_significant' is the number of significant"
+                       " digits kept for the total, a whole number from 1,"
+                       " not %r" % (roundSignificant,))
+rounding = roundDigits is not None or roundSignificant is not None
 for c in categories:
     for sp, table in tables[c].values():
         if table.missedLetter is not None \
@@ -969,15 +984,52 @@ for c in categories:
                     str(l) for l, b in letters)))
 
 def RoundHalfUp(x, digits):
-    # Like a spreadsheet's ROUND: 84.5 becomes 85 (Python's round gives 84).
-    scale = 10.0**int(digits)
+    # Like a spreadsheet's ROUND: 84.5 becomes 85 (Python's round gives
+    # 84).  Negative digits round to the tens, the hundreds, ...
+    digits = int(digits)
+    if digits < 0:
+        unit = 10.0**(-digits)
+        return math.floor(x/unit + 0.5)*unit
+    scale = 10.0**digits
     return math.floor(x*scale + 0.5)/scale
 
-def LetterGrade(total):
-    if roundDigits is not None: total = RoundHalfUp(total, roundDigits)
+def SignificantDecimals(x):
+    # The decimals that "round_significant" keeps for x.  With two
+    # significant digits: 0 for 78.93, 1 for 9.47 and -1, the tens, for
+    # 104.6.
+    if x <= 0: return 0
+    exponent = int(math.floor(math.log10(x)))
+    # The logarithm may be off by one right next to a power of ten.
+    if 10.0**exponent > x: exponent -= 1
+    elif 10.0**(exponent + 1) <= x: exponent += 1
+    return int(roundSignificant) - 1 - exponent
+
+def Rounded(total):
+    # The total as it is rounded before its letter is looked up, a half
+    # going up.  With two significant digits 78.93 becomes 79, 9.47
+    # becomes 9.5 and 104.6 becomes 100.  Without rounding in the
+    # configuration this is the total itself.
+    if roundDigits is not None: return RoundHalfUp(total, roundDigits)
+    if roundSignificant is not None:
+        return RoundHalfUp(total, SignificantDecimals(total))
+    return total
+
+def RoundedText(value):
+    # A rounded total as it is written: with the decimals that the
+    # rounding keeps and no others, as 79, 9.5 or 110.
+    decimals = int(roundDigits) if roundDigits is not None \
+        else SignificantDecimals(value)
+    return "%.*f" % (max(decimals, 0), value)
+
+def LetterOf(value):
+    # The letter of a value on the scale, as it is.
     for letter, bound in letters:
-        if total >= float(bound): return letter
+        if value >= float(bound): return letter
     return letters[-1][0] if letters else ""
+
+def LetterGrade(total):
+    # The letter of a total: the one of the rounded total.
+    return LetterOf(Rounded(total))
 
 # Grade every student.
 results = list()
@@ -1062,9 +1114,14 @@ for student in roster.student:
         notes.append(missedLetter[1])
         letterRule = missedLetter[2]
     letter = forcedLetter or LetterGrade(total)
+    # What the rounding changes: the rounded total, and the letter that
+    # the student would have without the rounding.  A forced letter is
+    # the same with and without it.
     results.append({"student": student, "scores": scores, "weights": w,
                     "details": details, "total": total,
                     "totalNoBonus": totalNoBonus, "letter": letter,
+                    "rounded": Rounded(total) if rounding else None,
+                    "letterPlain": forcedLetter or LetterOf(total),
                     "notes": notes, "excluded": excluded, "missed": missed,
                     "forced": forcedLetter is not None,
                     "letterRule": letterRule, "dropLowest": dropLowest})
@@ -1279,24 +1336,47 @@ for c in categories:
                 for r, name, above in rows],
                right=[4, 8])
 
-# The students that a small bump would move to a higher letter.
+# The students whose letter the rounding of the total changes: the
+# letter of their rounded total is not the one of the total itself.
+# The list gives both totals and both letters.
+if letters and rounding:
+    changed = [r for r in results if r["letter"] != r["letterPlain"]]
+    changed.sort(key=lambda r: -r["total"])
+    print("STUDENTS WITH A LETTER CHANGED BY THE ROUNDING: %d" % len(changed))
+    PrintTable(LIST_COLUMNS + ["Rounded Total", "Letter Without Rounding"],
+               [ListCells(r) + [RoundedText(r["rounded"]), r["letterPlain"]]
+                for r in changed],
+               right=[4, 6])
+
+# The students that a small bump would move to a higher letter.  The
+# points needed go up to the lowest total that the rounding takes to
+# the bound of that letter, which a bisection finds: 89.5 for a bound
+# of 90 and 82.5 for a bound of 82.5 when the total is rounded to a
+# whole number.  When the total is rounded the list gives the rounded
+# total too, the one that the letter of the student comes from.
 nearBound = float(config.get("near_bound", 0.5))
 if letters and nearBound > 0:
-    scale = 10.0**int(roundDigits) if roundDigits is not None else None
     near = list()
     for r in results:
         if r["forced"]: continue
         higher = LetterGrade(r["total"] + nearBound)
         if higher == r["letter"]: continue
-        threshold = float(letterGrades[higher])
-        if scale: threshold -= 0.5/scale
-        near.append((higher, threshold - r["total"], r))
+        bound = float(letterGrades[higher])
+        low, high = r["total"], r["total"] + nearBound
+        for step in range(100):
+            middle = (low + high)/2.0
+            if Rounded(middle) >= bound: high = middle
+            else: low = middle
+        near.append((higher, high - r["total"], r))
     print("STUDENTS WITHIN %g OF A HIGHER LETTER: %d" % (nearBound, len(near)))
     near.sort(key=lambda x: -x[2]["total"])
-    PrintTable(LIST_COLUMNS + ["Higher Letter", "Points Needed"],
-               [ListCells(r) + [higher, "%.2f" % max(needed, 0.0)]
+    PrintTable(LIST_COLUMNS + (["Rounded Total"] if rounding else list())
+               + ["Higher Letter", "Points Needed"],
+               [ListCells(r)
+                + ([RoundedText(r["rounded"])] if rounding else list())
+                + [higher, "%.2f" % max(needed, 0.0)]
                 for higher, needed, r in near],
-               right=[4, 7])
+               right=[4, 6, 8] if rounding else [4, 7])
 
 # The students whose total is above the maximum of the item "Total" of
 # the file for Brightspace, which extra credit allows.  That file gives
@@ -1335,19 +1415,31 @@ for who in options.students:
                 column, v, m, p, "  dropped" if dropped else ""))
     print("   total %.2f (without extra credit %.2f)  letter %s"
           % (r["total"], r["totalNoBonus"], r["letter"]))
+    if rounding:
+        print("   rounded total %s%s" % (
+            RoundedText(r["rounded"]),
+            "  letter without rounding %s" % r["letterPlain"]
+            if letters else ""))
 
 if options.dryRun:
     print("Dry run: no files written")
     sys.exit(0)
 
 # The results file: the roster columns, the score of every category,
-# the weight used for it, the totals and the letter.
+# the weight used for it, the totals and the letter.  When the total
+# is rounded the file keeps both results: "Total" is not rounded and
+# "Letter Without Rounding" is the letter that it would give, "Rounded
+# Total" is the rounded total and "Letter" the letter of the student.
 output = config.get("output")
 if output:
     fields = list(roster.fields)
     for c in categories: fields.append(c)
     for c in categories: fields.append("weight " + c)
-    fields += ["Total", "Total w/o extra credit", "Letter", "Notes"]
+    fields += ["Total", "Total w/o extra credit"]
+    if rounding:
+        fields += (["Letter Without Rounding"] if letters else list()) \
+            + ["Rounded Total"]
+    fields += ["Letter", "Notes"]
     with open(Path(output), "w", newline="") as f:
         writer = csv.DictWriter(f, fields, extrasaction="ignore")
         writer.writeheader()
@@ -1358,6 +1450,9 @@ if output:
                 row["weight " + c] = "%g" % r["weights"][c]
             row["Total"] = "%.2f" % r["total"]
             row["Total w/o extra credit"] = "%.2f" % r["totalNoBonus"]
+            if rounding:
+                row["Letter Without Rounding"] = r["letterPlain"]
+                row["Rounded Total"] = RoundedText(r["rounded"])
             row["Letter"] = r["letter"]
             row["Notes"] = "; ".join(r["notes"])
             writer.writerow(row)
@@ -1374,7 +1469,8 @@ if output:
 # import leaves that grade alone.  The minus of a letter is written as
 # a hyphen ("A-"), to keep what is imported in plain characters.  A
 # total above the maximum of its item is written as that maximum, for
-# the students listed in the printout.
+# the students listed in the printout.  When the total is rounded this
+# file has the rounded total, which is the one of the letter.
 if brightspace:
     def Number(value):
         # At most two decimals: 8, 97.1, 88.83.
@@ -1400,7 +1496,8 @@ if brightspace:
             s = r["student"]
             row = [s["LASTNAME"], s["FIRSTNAME"], s["SID"]]
             row += [Grade(r, c) for c in categories]
-            row += [Number(min(Cents(r["total"]), totalMax)),
+            written = r["rounded"] if rounding else Cents(r["total"])
+            row += [Number(min(written, totalMax)),
                     r["letter"].replace("\u2212", "-"), "#"]
             writer.writerow(row)
     print("Brightspace file written to", Path(brightspace))
@@ -1631,10 +1728,20 @@ def ExcelSheets():
         titles = ["Last Name", "First Name", "ID", "Section"] + categories \
             + ["weight " + c for c in categories] \
             + ["Total By Formula", "Total By Grader", "Difference"]
-        ROUNDED = None
-        if roundDigits is not None:
+        # When the total is rounded the sheet keeps both results, each
+        # by formula and as this script has it: the total as it is with
+        # the letter that it would give, then the rounded total with
+        # the letter of the student.
+        PLAIN = ROUNDED = None
+        if rounding and letters:
+            PLAIN = len(titles)
+            titles += ["Letter Without Rounding",
+                       "Letter Without Rounding By Grader",
+                       "Same Without Rounding"]
+        if rounding:
             ROUNDED = len(titles)
-            titles.append("Rounded Total")
+            titles += ["Rounded Total", "Rounded Total By Grader",
+                       "Rounded Difference"]
         if letters:
             BY_TOTAL, FORCED, LETTER, GRADER, SAME = range(
                 len(titles), len(titles) + 5)
@@ -1645,6 +1752,21 @@ def ExcelSheets():
             bounds, marks = ["%s%s:%s" % (where, CellName(1, column, "rc"),
                                           CellName(len(letters), column, "rc"))
                              for column in (0, 1)]
+        def OnScale(cell):
+            # The formula of the letter of a cell on the scale.
+            formula = "LOOKUP(%s,%s,%s)" % (cell, bounds, marks)
+            if float(letters[-1][1]) > 0:
+                # A total below the lowest bound has the lowest
+                # letter, which LOOKUP alone does not give.
+                formula = "IF(%s<%s%s,%s%s,%s)" % (
+                    cell, where, CellName(1, 0, "rc"),
+                    where, CellName(1, 1, "rc"), formula)
+            return formula
+        def Same(row, column):
+            # Compares the letter by formula in a column with the one
+            # of this script, which is next to it.
+            return Formula('IF(EXACT(%s,%s),"yes","NO")' % (
+                CellName(row, column), CellName(row, column + 1)))
         NOTES = len(titles)
         titles.append("Notes")
         for column, title in enumerate(titles):
@@ -1670,27 +1792,38 @@ def ExcelSheets():
             sheet.Set(row, TOTAL + 2, Formula("ABS(%s-%s)" % (
                 CellName(row, TOTAL), CellName(row, TOTAL + 1))), "difference")
             basis = CellName(row, TOTAL)
+            if PLAIN is not None:
+                # The letter without the rounding: the forced letter,
+                # or the one of the total as it is.
+                sheet.Set(row, PLAIN, Formula('IF(%s<>"",%s,%s)' % (
+                    CellName(row, FORCED), CellName(row, FORCED),
+                    OnScale(basis))))
+                sheet.Set(row, PLAIN + 1, str(r["letterPlain"]))
+                sheet.Set(row, PLAIN + 2, Same(row, PLAIN))
             if ROUNDED is not None:
-                # ROUND rounds a half up, as this script does.
-                sheet.Set(row, ROUNDED, Formula("ROUND(%s,%d)" % (
-                    basis, int(roundDigits))))
+                # ROUND rounds a half up, as this script does.  For
+                # significant digits the decimals to keep follow from
+                # the size of the total: 1 less than the digits for a
+                # total from 1 to 10, 2 less from 10 to 100, ...
+                if roundDigits is not None:
+                    rounded = "ROUND(%s,%d)" % (basis, int(roundDigits))
+                else:
+                    rounded = "IF(%s>0,ROUND(%s,%d-INT(LOG10(%s))),0)" % (
+                        basis, basis, int(roundSignificant) - 1, basis)
+                sheet.Set(row, ROUNDED, Formula(rounded))
+                sheet.Set(row, ROUNDED + 1, r["rounded"])
+                sheet.Set(row, ROUNDED + 2, Formula("ABS(%s-%s)" % (
+                    CellName(row, ROUNDED), CellName(row, ROUNDED + 1))),
+                    "difference")
                 basis = CellName(row, ROUNDED)
             if letters:
-                byTotal = "LOOKUP(%s,%s,%s)" % (basis, bounds, marks)
-                if float(letters[-1][1]) > 0:
-                    # A total below the lowest bound has the lowest
-                    # letter, which LOOKUP alone does not give.
-                    byTotal = "IF(%s<%s%s,%s%s,%s)" % (
-                        basis, where, CellName(1, 0, "rc"),
-                        where, CellName(1, 1, "rc"), byTotal)
-                sheet.Set(row, BY_TOTAL, Formula(byTotal))
+                sheet.Set(row, BY_TOTAL, Formula(OnScale(basis)))
                 if r["forced"]: sheet.Set(row, FORCED, str(r["letter"]))
                 sheet.Set(row, LETTER, Formula('IF(%s<>"",%s,%s)' % (
                     CellName(row, FORCED), CellName(row, FORCED),
                     CellName(row, BY_TOTAL))))
                 sheet.Set(row, GRADER, str(r["letter"]))
-                sheet.Set(row, SAME, Formula('IF(EXACT(%s,%s),"yes","NO")' % (
-                    CellName(row, LETTER), CellName(row, GRADER))))
+                sheet.Set(row, SAME, Same(row, LETTER))
             sheet.Set(row, NOTES, "; ".join(r["notes"]))
         sheet.Set(0, SCORE, "Scores in percent, from the sheets of the"
                             " categories", "muted")
@@ -1703,10 +1836,16 @@ def ExcelSheets():
         sheet.Set(0, TOTAL + 2, Formula("MAX(%s:%s)" % (
             CellName(FIRST, TOTAL + 2), CellName(last, TOTAL + 2))),
             "difference")
-        if letters:
-            sheet.Set(0, GRADER, "Letters that differ", "muted")
-            sheet.Set(0, SAME, Formula('COUNTIF(%s:%s,"NO")' % (
-                CellName(FIRST, SAME), CellName(last, SAME))))
+        if ROUNDED is not None:
+            sheet.Set(0, ROUNDED + 1, "Largest difference", "muted")
+            sheet.Set(0, ROUNDED + 2, Formula("MAX(%s:%s)" % (
+                CellName(FIRST, ROUNDED + 2), CellName(last, ROUNDED + 2))),
+                "difference")
+        for column in ([GRADER] if letters else list()) \
+                + ([PLAIN + 1] if PLAIN is not None else list()):
+            sheet.Set(0, column, "Letters that differ", "muted")
+            sheet.Set(0, column + 1, Formula('COUNTIF(%s:%s,"NO")' % (
+                CellName(FIRST, column + 1), CellName(last, column + 1))))
         sheet.freeze = (FIRST, 4)
         sheet.filter = "%s:%s" % (CellName(HEAD, 0), CellName(last, NOTES))
 
@@ -1744,10 +1883,14 @@ def ExcelSheets():
             scale.Set(row, 1, str(letter))
         scale.Set(0, 3, "The letter of a total is the one of the highest"
                         " bound that it reaches", "muted")
-        if roundDigits is not None:
-            scale.Set(1, 3, "The total is first rounded to %d decimal%s,"
-                            " a half up" % (int(roundDigits), "" if int(
-                                roundDigits) == 1 else "s"), "muted")
+        if rounding:
+            number, unit = (int(roundDigits), "decimal") \
+                if roundDigits is not None \
+                else (int(roundSignificant), "significant digit")
+            scale.Set(1, 3, "The total is first rounded to %d %s%s,"
+                            " a half up" % (number, unit,
+                                            "" if number == 1 else "s"),
+                      "muted")
         scale.widths[0] = 14
         sheets.append(scale)
     return sheets

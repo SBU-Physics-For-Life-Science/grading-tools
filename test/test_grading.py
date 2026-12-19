@@ -28,6 +28,7 @@ import csv
 import decimal
 import importlib.util
 import io
+import math
 import os
 import re
 import shutil
@@ -124,14 +125,15 @@ class Calculator:
     # empty cell is None.  Of a range, SUM, COUNT, AVERAGE, MAX and
     # SMALL take the numbers and ignore the texts and the empty cells;
     # IF computes only the value that it returns; ROUND rounds a half
-    # away from zero.
+    # away from zero.  A name followed by "(" is a function, also when
+    # it reads like a cell, as LOG10.
     TOKEN = re.compile(r"""\s*(?:
         (?P<number>\d+(?:\.\d+)?)
       | "(?P<text>(?:[^"]|"")*)"
+      | (?P<name>[A-Z][A-Z0-9]*(?=\()|TRUE|FALSE)
       | (?P<cells>(?:'(?P<sheet>(?:[^']|'')+)'!)?
             \$?(?P<c1>[A-Z]+)\$?(?P<r1>\d+)
             (?::\$?(?P<c2>[A-Z]+)\$?(?P<r2>\d+))?)
-      | (?P<name>[A-Z]+)
       | (?P<symbol><>|<=|>=|[-+*/(),<>=]))""", re.X)
 
     def __init__(self, sheets):
@@ -281,6 +283,8 @@ class Calculator:
         if name == "SMALL":
             return sorted(self.Numbers(values[:1]))[int(values[1]) - 1]
         if name == "ABS": return abs(self.Number(values[0]))
+        if name == "INT": return float(math.floor(self.Number(values[0])))
+        if name == "LOG10": return math.log10(self.Number(values[0]))
         if name == "ROUND":
             # As a spreadsheet, on the fifteen digits that it keeps.
             unit = decimal.Decimal(1).scaleb(-int(values[1]))
@@ -471,7 +475,8 @@ class TestCourseGrader(Workspace):
             "OrgDefinedId", "Username", "Last Name", "First Name", "Section",
             "midterm", "homework", "lab", "bonus",
             "weight midterm", "weight homework", "weight lab", "weight bonus",
-            "Total", "Total w/o extra credit", "Letter", "Notes"])
+            "Total", "Total w/o extra credit", "Letter Without Rounding",
+            "Rounded Total", "Letter", "Notes"])
         self.assertEqual(sorted(rows), [ANN, BOB, CARL, DANA, EVE])
 
     def test_repeated_header_name_is_rejected(self):
@@ -577,10 +582,13 @@ class TestCourseGrader(Workspace):
         self.assertRegex(out, r"letter grades section 02: B 1\s+F 1\s+I 1")
         self.assertIn("4 students with exceptions", out)
         # Dana is 0.2 from a D; Carl's letter is forced, so not listed.
+        # The total is rounded, so the list gives the rounded total too.
         self.assertRegex(
             out, r"STUDENTS WITHIN 0\.5 OF A HIGHER LETTER: 1\n"
-                 r"\s+" + LISTED + r"\s+Higher Letter\s+Points Needed\n"
-                 r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+D\s+0\.20\n")
+                 r"\s+" + LISTED
+                 + r"\s+Rounded Total\s+Higher Letter\s+Points Needed\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+59\s+D"
+                 r"\s+0\.20\n")
 
     def test_zero_scores_without_exception(self):
         # The midterm is marked as an exam, the homework and the lab
@@ -1100,7 +1108,7 @@ class TestCourseGrader(Workspace):
         self.assertRegex(
             out, r"MISSED LABS: 1\n.*\n.*\n"
                  r"STUDENTS WITH THE LETTER I: 1\n" + HEAD + CARL_ROW
-                 + r"STUDENTS WITHIN")
+                 + r"STUDENTS WITH A LETTER CHANGED BY THE ROUNDING: 1\n")
         # A second I, without a note, comes first with its higher
         # total.  Another letter outside the scale has its own list,
         # with the notes of all the exceptions of the student.  A
@@ -1123,6 +1131,7 @@ class TestCourseGrader(Workspace):
                  + r"STUDENTS WITH THE LETTER W: 1\n" + HEAD
                  + r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+W\s+F"
                  r"\s+Lab corrected; Withdrew\n"
+                 r"STUDENTS WITH A LETTER CHANGED BY THE ROUNDING: 0\n"
                  r"STUDENTS WITHIN")
         self.assertNotIn("STUDENTS WITH THE LETTER F", out)
         # Nobody has such a letter: there is no list.
@@ -1249,17 +1258,21 @@ class TestCourseGrader(Workspace):
                                         "lab", "bonus", "Scale"])
         total = sheets["Total"]
         self.assertEqual(
-            [total[c + "3"] for c in "ABCDEFGHIJKLMNOPQRSTUV"],
+            [total[c + "3"] for c in list("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+             + ["AA"]],
             ["Last Name", "First Name", "ID", "Section", "midterm",
              "homework", "lab", "bonus", "weight midterm", "weight homework",
              "weight lab", "weight bonus", "Total By Formula",
-             "Total By Grader", "Difference", "Rounded Total",
+             "Total By Grader", "Difference", "Letter Without Rounding",
+             "Letter Without Rounding By Grader", "Same Without Rounding",
+             "Rounded Total", "Rounded Total By Grader", "Rounded Difference",
              "Letter By Total", "Forced Letter", "Letter By Formula",
              "Letter By Grader", "Same Letter", "Notes"])
         # The weights of the configuration are above these names.
         self.assertEqual([total[c + "2"] for c in "IJKL"], [30, 30, 40, 5])
         # For every student the formulas give what the results file
-        # has: the scores, the total and the letter.
+        # has: the scores, then the total as it is with the letter that
+        # it would give, then the rounded total with the letter.
         names = ("midterm", "homework", "lab", "bonus")
         fields, grades = self.Grades()
         for row, sid in enumerate((ANN, BOB, CARL, DANA, EVE), 4):
@@ -1278,16 +1291,40 @@ class TestCourseGrader(Workspace):
                              grade["Total"])
             self.assertEqual("%.2f" % total["N%d" % row], grade["Total"])
             self.assertAlmostEqual(book.Value("Total", "O%d" % row), 0, 9)
-            self.assertEqual(book.Value("Total", "S%d" % row), grade["Letter"])
-            self.assertEqual(total["T%d" % row], grade["Letter"])
-            self.assertEqual(book.Value("Total", "U%d" % row), "yes")
-            self.assertEqual(total.get("V%d" % row, ""), grade["Notes"])
-        # Above the columns: the largest difference and the number of
-        # letters that differ.
-        self.assertEqual(total["O1"], "MAX(O4:O8)")
-        self.assertAlmostEqual(book.Value("Total", "O1"), 0, 9)
-        self.assertEqual(total["U1"], 'COUNTIF(U4:U8,"NO")')
-        self.assertEqual(book.Value("Total", "U1"), 0)
+            self.assertIsInstance(total["P%d" % row], Formula)
+            self.assertEqual(book.Value("Total", "P%d" % row),
+                             grade["Letter Without Rounding"])
+            self.assertEqual(total["Q%d" % row],
+                             grade["Letter Without Rounding"])
+            self.assertEqual(book.Value("Total", "R%d" % row), "yes")
+            self.assertIsInstance(total["S%d" % row], Formula)
+            self.assertEqual("%g" % book.Value("Total", "S%d" % row),
+                             grade["Rounded Total"])
+            self.assertEqual("%g" % total["T%d" % row],
+                             grade["Rounded Total"])
+            self.assertEqual(book.Value("Total", "U%d" % row), 0)
+            self.assertEqual(book.Value("Total", "X%d" % row), grade["Letter"])
+            self.assertEqual(total["Y%d" % row], grade["Letter"])
+            self.assertEqual(book.Value("Total", "Z%d" % row), "yes")
+            self.assertEqual(total.get("AA%d" % row, ""), grade["Notes"])
+        self.assertEqual([(grades[s]["Total"], grades[s]["Rounded Total"],
+                           grades[s]["Letter Without Rounding"],
+                           grades[s]["Letter"])
+                          for s in (ANN, BOB, CARL, DANA, EVE)],
+                         [("101.00", "101", "A", "A"),
+                          ("55.71", "56", "F", "F"),
+                          ("77.00", "77", "I", "I"),
+                          ("59.30", "59", "F", "F"),
+                          ("79.50", "80", "C", "B")])
+        # Above the columns: the largest differences and the numbers
+        # of letters that differ.
+        for cell, formula in (("O1", "MAX(O4:O8)"), ("U1", "MAX(U4:U8)"),
+                              ("R1", 'COUNTIF(R4:R8,"NO")'),
+                              ("Z1", 'COUNTIF(Z4:Z8,"NO")')):
+            self.assertEqual(total[cell], formula)
+            self.assertAlmostEqual(book.Value("Total", cell), 0, 9)
+        self.assertEqual([total[c] for c in ("N1", "T1", "Q1", "Y1")],
+                         ["Largest difference"]*2 + ["Letters that differ"]*2)
         # A score comes from the sheet of its category by the id of
         # the student, and the total is the sum of the scores times
         # their weights.
@@ -1296,22 +1333,34 @@ class TestCourseGrader(Workspace):
         self.assertEqual(total["M4"], "(E4*I4+F4*J4+G4*K4+H4*L4)/100")
         self.assertEqual(total["O4"], "ABS(M4-N4)")
         # The letter is the one of the rounded total on the scale:
-        # Eve's 79.5 rounds to 80, a B.
-        self.assertEqual(total["P8"], "ROUND(M8,0)")
-        self.assertEqual(book.Value("Total", "P8"), 80)
+        # Eve's 79.5 rounds to 80, a B.  Without the rounding it is
+        # the one of the total itself, a C, unless a letter is forced.
+        self.assertEqual(total["S8"], "ROUND(M8,0)")
+        self.assertEqual(book.Value("Total", "S8"), 80)
+        self.assertEqual(total["U8"], "ABS(S8-T8)")
         self.assertEqual(
-            total["Q8"], "LOOKUP(P8,'Scale'!$A$2:$A$6,'Scale'!$B$2:$B$6)")
-        self.assertEqual(total["S8"], 'IF(R8<>"",R8,Q8)')
-        self.assertEqual(total["U8"], 'IF(EXACT(S8,T8),"yes","NO")')
+            total["V8"], "LOOKUP(S8,'Scale'!$A$2:$A$6,'Scale'!$B$2:$B$6)")
+        self.assertEqual(total["X8"], 'IF(W8<>"",W8,V8)')
+        self.assertEqual(total["Z8"], 'IF(EXACT(X8,Y8),"yes","NO")')
+        self.assertEqual(
+            total["P8"], 'IF(W8<>"",W8,LOOKUP(M8,\'Scale\'!$A$2:$A$6,'
+                         '\'Scale\'!$B$2:$B$6))')
+        self.assertEqual(total["R8"], 'IF(EXACT(P8,Q8),"yes","NO")')
+        self.assertEqual((book.Value("Total", "P8"),
+                          book.Value("Total", "X8")), ("C", "B"))
         scale = sheets["Scale"]
         self.assertEqual([(scale["A%d" % r], scale["B%d" % r])
                           for r in range(1, 7)],
                          [("Lower Bound", "Letter"), (0, "F"), (60, "D"),
                           (70, "C"), (80, "B"), (90, "A")])
-        # Carl's I is forced by an exception; his total gives a C.
-        self.assertEqual(book.Value("Total", "Q6"), "C")
-        self.assertEqual([total.get("R%d" % r) for r in range(4, 9)],
+        # Carl's I is forced by an exception, with and without the
+        # rounding; his total gives a C.
+        self.assertEqual(book.Value("Total", "V6"), "C")
+        self.assertEqual([total.get("W%d" % r) for r in range(4, 9)],
                          [None, None, "I", None, None])
+        self.assertEqual(book.Value("Total", "P6"), "I")
+        self.assertEqual(sheets["Scale"]["D2"], "The total is first rounded"
+                                                " to 0 decimals, a half up")
         # Bob's midterm is excluded: his weights are not those of the
         # configuration, and they are coloured.
         self.assertEqual(total["I5"], 0)
@@ -1384,16 +1433,20 @@ class TestCourseGrader(Workspace):
         midterm["J4"] = 1.0
         book = Calculator(sheets)
         self.assertAlmostEqual(book.Value("Total", "M4"), 78.5)
-        self.assertEqual(book.Value("Total", "S4"), "C")
-        self.assertEqual(book.Value("Total", "U4"), "NO")
+        self.assertEqual(book.Value("Total", "S4"), 79)
+        self.assertEqual(book.Value("Total", "P4"), "C")
+        self.assertEqual(book.Value("Total", "X4"), "C")
+        self.assertEqual(book.Value("Total", "Z4"), "NO")
         self.assertAlmostEqual(book.Value("Total", "O1"), 22.5)
-        self.assertEqual(book.Value("Total", "U1"), 1)
+        self.assertAlmostEqual(book.Value("Total", "U1"), 22)
+        self.assertEqual(book.Value("Total", "R1"), 1)
+        self.assertEqual(book.Value("Total", "Z1"), 1)
         # The row of the names has the buttons that sort and filter
         # the students, and stays in view with the rows above it.
         with zipfile.ZipFile(self.File("grades.xlsx")) as archive:
             xml = [archive.read("xl/worksheets/sheet%d.xml" % n).decode()
                    for n in (1, 3, 6)]
-        self.assertIn('<autoFilter ref="A3:V8"/>', xml[0])
+        self.assertIn('<autoFilter ref="A3:AA8"/>', xml[0])
         self.assertIn('ySplit="3" topLeftCell="E4"', xml[0])
         self.assertIn('<autoFilter ref="A3:O8"/>', xml[1])
         self.assertIn('ySplit="3" topLeftCell="F4"', xml[1])
@@ -1584,7 +1637,8 @@ class TestCourseGrader(Workspace):
         # names and the id, a column per grade item and a last column
         # with "#".  The midterm, an exam of 4 points, is in points and
         # the other categories are in percent.  Bob's midterm is
-        # excluded and his cell stays empty.
+        # excluded and his cell stays empty.  The total is the rounded
+        # one, which is the one of the letter: 56 for Bob's 55.71.
         out = self.Course("course.yaml").stdout
         raw, header, rows = self.Brightspace()
         self.assertEqual(header, [
@@ -1597,10 +1651,10 @@ class TestCourseGrader(Workspace):
             "Letter Text Grade", "End-of-Line Indicator"])
         self.assertEqual(rows, [
             ["Alpha", "Ann", ANN, "4", "100", "90", "100", "100", "A", "#"],
-            ["Beta", "Bob", BOB, "", "50", "60", "0", "55.71", "F", "#"],
+            ["Beta", "Bob", BOB, "", "50", "60", "0", "56", "F", "#"],
             ["Gamma", "Carl", CARL, "3", "80", "70", "50", "77", "I", "#"],
-            ["Delta", "Dana", DANA, "0", "75", "92", "0", "59.3", "F", "#"],
-            ["Epsilon", "Eve", EVE, "2", "100", "86.25", "0", "79.5", "B",
+            ["Delta", "Dana", DANA, "0", "75", "92", "0", "59", "F", "#"],
+            ["Epsilon", "Eve", EVE, "2", "100", "86.25", "0", "80", "B",
              "#"]])
         # Ann's total of 101, with the bonus, is above the maximum of
         # the item: it is written as 100 and the printout names her,
@@ -1747,6 +1801,619 @@ class TestCourseGrader(Workspace):
         self.assertEqual(bob["weight homework"], "50")
         self.assertEqual(bob["weight lab"], "50")
         self.assertAlmostEqual(float(bob["Total"]), 55.0, places=2)  # 25 + 30
+
+    ###########################################################
+    # The rounding of the total.
+    #
+    # A course of one category in percent and an extra credit of 10%:
+    # the total of a student is "Points" plus a tenth of "Bonus".  The
+    # totals are chosen to show the rounding.
+    POINTS = (("Able", 89.5, 0), ("Baker", 89.49, 0), ("Cole", 9.47, 0),
+              ("Dunn", 100, 46), ("Eads", 100, 50), ("Ford", 99.5, 0),
+              ("Gray", 0, 0), ("Hale", 9.96, 0), ("Ives", 79.5, 0),
+              ("Judd", 0.047, 0))
+
+    def Points(self, settings, students=POINTS,
+               scale="{A: 90, B: 80, C: 70, D: 60, F: 0}"):
+        with open(self.File("class.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,Last Name,First Name\n" + "".join(
+                "2000000%02d,%s,Pat\n" % (i, name)
+                for i, (name, points, bonus) in enumerate(students, 1)))
+        with open(self.File("points.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,Points,Bonus\n" + "".join(
+                "2000000%02d,%s,%s\n" % (i, points, bonus)
+                for i, (name, points, bonus) in enumerate(students, 1)))
+        with open(self.File("points.yaml"), "w") as f:
+            f.write("roster: class.csv\n"
+                    "output: grades.csv\n"
+                    "brightspace: brightspace.csv\n"
+                    "excel: grades.xlsx\n"
+                    + ("letter_grades: %s\n" % scale if scale else "")
+                    + settings +
+                    "categories:\n"
+                    "  points: {weight: 100, file: points.csv,"
+                    " column: Points}\n"
+                    "  bonus: {weight: 10, extra_credit: true,"
+                    " file: points.csv, column: Bonus}\n")
+
+    def Column(self, name):
+        # A column of the results file, in the order of the roster.
+        fields, rows = ReadCsv(self.File("grades.csv"))
+        return [row[name] for row in rows]
+
+    def test_rounding_to_significant_digits(self):
+        # Two significant digits: 89.5 becomes 90, 9.47 becomes 9.5 and
+        # 104.6 becomes 100.  The results file keeps both results: the
+        # total with the letter that it would give, then the rounded
+        # total with the letter of the student.
+        self.Points("round_significant: 2\n")
+        out = self.Course("points.yaml").stdout
+        fields, rows = ReadCsv(self.File("grades.csv"))
+        self.assertEqual(fields[-6:], [
+            "Total", "Total w/o extra credit", "Letter Without Rounding",
+            "Rounded Total", "Letter", "Notes"])
+        self.assertEqual(self.Column("Total"), [
+            "89.50", "89.49", "9.47", "104.60", "105.00", "99.50", "0.00",
+            "9.96", "79.50", "0.05"])
+        self.assertEqual(self.Column("Rounded Total"), [
+            "90", "89", "9.5", "100", "110", "100", "0", "10", "80", "0.047"])
+        self.assertEqual(self.Column("Letter Without Rounding"),
+                         list("BBFAAAFFCF"))
+        self.assertEqual(self.Column("Letter"), list("ABFAAAFFBF"))
+        # The printout lists the two students whose letter the
+        # rounding changes, the highest total first.
+        self.assertRegex(
+            out, r"STUDENTS WITH A LETTER CHANGED BY THE ROUNDING: 2\n"
+                 r"\s+" + LISTED + r"\s+Rounded Total"
+                 r"\s+Letter Without Rounding\n"
+                 r"\s+Able\s+Pat\s+200000001\s+NA\s+89\.50\s+A\s+90\s+B\n"
+                 r"\s+Ives\s+Pat\s+200000009\s+NA\s+79\.50\s+B\s+80\s+C\n"
+                 r"STUDENTS WITHIN")
+        # The file for Brightspace has the rounded total, at most the
+        # 100 of its item, and the letter of the student.
+        raw, header, rows = self.Brightspace()
+        self.assertEqual(header[-3], "Total Points Grade <Numeric"
+                                     " MaxPoints:100>")
+        self.assertEqual([row[-3] for row in rows], [
+            "90", "89", "9.5", "100", "100", "100", "0", "10", "80", "0.05"])
+        self.assertEqual([row[-2] for row in rows], list("ABFAAAFFBF"))
+        self.assertIn("ABOVE 100, WRITTEN AS 100 FOR BRIGHTSPACE: 2\n", out)
+        # The workbook has both results by formula, next to those of
+        # the script.
+        sheets, fills, book = self.Workbook()
+        total = sheets["Total"]
+        self.assertEqual(
+            [total[c + "3"] for c in "IJKLMNOPQRSTUVW"],
+            ["Total By Formula", "Total By Grader", "Difference",
+             "Letter Without Rounding", "Letter Without Rounding By Grader",
+             "Same Without Rounding", "Rounded Total",
+             "Rounded Total By Grader", "Rounded Difference",
+             "Letter By Total", "Forced Letter", "Letter By Formula",
+             "Letter By Grader", "Same Letter", "Notes"])
+        self.assertEqual(total["O4"], "IF(I4>0,ROUND(I4,1-INT(LOG10(I4))),0)")
+        self.assertEqual(["%g" % book.Value("Total", "O%d" % r)
+                          for r in range(4, 14)],
+                         self.Column("Rounded Total"))
+        self.assertEqual(["%g" % total["P%d" % r] for r in range(4, 14)],
+                         self.Column("Rounded Total"))
+        self.assertEqual([book.Value("Total", "L%d" % r)
+                          for r in range(4, 14)], list("BBFAAAFFCF"))
+        self.assertEqual([total["M%d" % r] for r in range(4, 14)],
+                         list("BBFAAAFFCF"))
+        self.assertEqual([book.Value("Total", "T%d" % r)
+                          for r in range(4, 14)], list("ABFAAAFFBF"))
+        for cell in ("K1", "Q1", "N1", "V1"):
+            self.assertAlmostEqual(book.Value("Total", cell), 0, 9)
+        self.assertEqual(sheets["Scale"]["D2"], "The total is first rounded"
+                         " to 2 significant digits, a half up")
+        # The breakdown of a student gives both results too.
+        out = self.Course("-n", "-s", "200000001", "points.yaml").stdout
+        self.assertIn("   total 89.50 (without extra credit 89.50)"
+                      "  letter A\n"
+                      "   rounded total 90  letter without rounding B\n", out)
+
+    def test_rounding_options(self):
+        # The digits of "round_significant" and the decimals of
+        # "round_digits".
+        for settings, rounded, letters in (
+                ("round_significant: 1\n",
+                 ["90", "90", "9", "100", "100", "100", "0", "10", "80",
+                  "0.05"], "AAFAAAFFBF"),
+                ("round_significant: 3\n",
+                 ["89.5", "89.5", "9.47", "105", "105", "99.5", "0", "9.96",
+                  "79.5", "0.0470"], "BBFAAAFFCF"),
+                ("round_digits: 0\n",
+                 ["90", "89", "9", "105", "105", "100", "0", "10", "80", "0"],
+                 "ABFAAAFFBF"),
+                ("round_digits: 1\n",
+                 ["89.5", "89.5", "9.5", "104.6", "105.0", "99.5", "0.0",
+                  "10.0", "79.5", "0.0"], "BBFAAAFFCF")):
+            self.Points(settings)
+            self.Course("points.yaml")
+            self.assertEqual(self.Column("Rounded Total"), rounded, settings)
+            self.assertEqual(self.Column("Letter"), list(letters), settings)
+            self.assertEqual(self.Column("Letter Without Rounding"),
+                             list("BBFAAAFFCF"), settings)
+            # The formulas of the workbook give the same.
+            sheets, fills, book = self.Workbook()
+            self.assertEqual(
+                [float("%.10g" % book.Value("Total", "O%d" % r))
+                 for r in range(4, 14)], [float(v) for v in rounded], settings)
+            self.assertEqual([book.Value("Total", "T%d" % r)
+                              for r in range(4, 14)], list(letters), settings)
+            for cell in ("Q1", "N1", "V1"):
+                self.assertAlmostEqual(book.Value("Total", cell), 0, 9)
+        # Without rounding there is one result: the files and the
+        # printout are as they were.
+        self.Points("")
+        out = self.Course("points.yaml").stdout
+        fields, rows = ReadCsv(self.File("grades.csv"))
+        self.assertEqual(fields[-4:], ["Total", "Total w/o extra credit",
+                                       "Letter", "Notes"])
+        self.assertEqual(self.Column("Letter"), list("BBFAAAFFCF"))
+        self.assertNotIn("CHANGED BY THE ROUNDING", out)
+        raw, header, rows = self.Brightspace()
+        self.assertEqual([row[-3] for row in rows], [
+            "89.5", "89.49", "9.47", "100", "100", "99.5", "0", "9.96",
+            "79.5", "0.05"])
+        self.assertEqual(
+            [self.Workbook()[0]["Total"][c + "3"] for c in "IJKLMNOPQ"],
+            ["Total By Formula", "Total By Grader", "Difference",
+             "Letter By Total", "Forced Letter", "Letter By Formula",
+             "Letter By Grader", "Same Letter", "Notes"])
+        self.assertNotIn("rounded total",
+                         self.Course("-n", "-s", "200000001",
+                                     "points.yaml").stdout)
+        # Without a scale there is no letter: the rounded total alone.
+        self.Points("round_significant: 2\n", scale=None)
+        out = self.Course("-s", "200000001", "points.yaml").stdout
+        fields, rows = ReadCsv(self.File("grades.csv"))
+        self.assertEqual(fields[-5:], ["Total", "Total w/o extra credit",
+                                       "Rounded Total", "Letter", "Notes"])
+        self.assertEqual(self.Column("Rounded Total")[:4],
+                         ["90", "89", "9.5", "100"])
+        self.assertEqual(set(self.Column("Letter")), {""})
+        self.assertNotIn("CHANGED BY THE ROUNDING", out)
+        self.assertIn("   rounded total 90\n", out)
+        sheets, fills, book = self.Workbook()
+        self.assertEqual(list(sheets), ["Total", "points", "bonus"])
+        self.assertEqual([sheets["Total"][c + "3"] for c in "IJKLMNO"],
+                         ["Total By Formula", "Total By Grader", "Difference",
+                          "Rounded Total", "Rounded Total By Grader",
+                          "Rounded Difference", "Notes"])
+        self.assertEqual(book.Value("Total", "N1"), 0)
+
+    def test_bad_rounding_is_rejected(self):
+        # One way of rounding at a time, and a whole number of digits.
+        for settings, message in (
+                ("round_digits: 0\nround_significant: 2\n",
+                 "give one of the two, not both"),
+                ("round_significant: 0\n", "a whole number from 1, not 0"),
+                ("round_significant: -2\n", "a whole number from 1, not -2"),
+                ("round_significant: 2.5\n", "a whole number from 1, not 2.5"),
+                ("round_significant: two\n",
+                 "a whole number from 1, not 'two'")):
+            self.Points(settings)
+            proc = self.Course("points.yaml", check=False)
+            self.assertNotEqual(proc.returncode, 0, settings)
+            self.assertIn(message, proc.stdout + proc.stderr)
+            self.assertFalse(os.path.exists(self.File("grades.csv")))
+
+    def test_points_needed_for_a_higher_letter(self):
+        # The points needed go up to the lowest total that is rounded
+        # to the bound of the higher letter or above.  Rounded to a
+        # whole number that is 89.5 for a bound of 90, but 82.5 for a
+        # bound of 82.5: 82 is below it.  The list gives the rounded
+        # total next to the total.
+        students = (("Able", 82.2, 0), ("Baker", 89.2, 0), ("Cole", 74.2, 0),
+                    ("Dunn", 60, 0))
+        scale = '{A: 90, "A-": 82.5, B: 75, F: 0}'
+        HEAD = r"\s+" + LISTED + r"%s\s+Higher Letter\s+Points Needed\n"
+        for settings in ("round_digits: 0\n", "round_significant: 2\n"):
+            self.Points(settings, students, scale)
+            out = self.Course("-n", "points.yaml").stdout
+            self.assertRegex(
+                out, r"STUDENTS WITHIN 0\.5 OF A HIGHER LETTER: 3\n"
+                     + HEAD % r"\s+Rounded Total"
+                     + r"\s+Baker\s+Pat\s+200000002\s+NA\s+89\.20\s+A-\s+89"
+                     r"\s+A\s+0\.30\n"
+                     r"\s+Able\s+Pat\s+200000001\s+NA\s+82\.20\s+B\s+82"
+                     r"\s+A-\s+0\.30\n"
+                     r"\s+Cole\s+Pat\s+200000003\s+NA\s+74\.20\s+F\s+74"
+                     r"\s+B\s+0\.30\n", settings)
+        # With one decimal the rounded total keeps it.  82.45 is the
+        # lowest total rounded to 82.5, so Able needs 0.25, and Baker
+        # and Cole are more than 0.5 below the 89.95 and the 74.95 that
+        # they need.
+        self.Points("round_digits: 1\n", students, scale)
+        out = self.Course("-n", "points.yaml").stdout
+        self.assertRegex(
+            out, r"STUDENTS WITHIN 0\.5 OF A HIGHER LETTER: 1\n"
+                 + HEAD % r"\s+Rounded Total"
+                 + r"\s+Able\s+Pat\s+200000001\s+NA\s+82\.20\s+B\s+82\.2"
+                 r"\s+A-\s+0\.25\n")
+        # Without rounding the bound itself must be reached, and the
+        # list has no rounded total.
+        self.Points("", students, scale)
+        out = self.Course("-n", "points.yaml").stdout
+        self.assertRegex(
+            out, r"STUDENTS WITHIN 0\.5 OF A HIGHER LETTER: 1\n" + HEAD % ""
+                 + r"\s+Able\s+Pat\s+200000001\s+NA\s+82\.20\s+B\s+A-"
+                 r"\s+0\.30\n")
+        self.assertNotIn("Rounded Total", out)
+
+    ###########################################################
+    # The options that say how a file names its columns and its
+    # students.
+    def Configure(self, name, text):
+        with open(self.File(name), "w") as f: f.write(text)
+
+    def Scores(self, category):
+        # The scores of a category in the results file, for the five
+        # students of the roster.
+        fields, rows = self.Grades()
+        return [rows[s][category] for s in (ANN, BOB, CARL, DANA, EVE)]
+
+    def Stops(self, config, message):
+        # The run must stop with this message and write no results.
+        proc = self.Course(config, check=False)
+        self.assertNotEqual(proc.returncode, 0, message)
+        self.assertIn(message, proc.stdout + proc.stderr)
+        self.assertFalse(os.path.exists(self.File("grades.csv")))
+
+    def test_roster_columns(self):
+        # A roster that calls its columns otherwise: "roster_columns"
+        # names those of the id and of the names, "section_column" the
+        # one of the section.
+        with open(self.File("class.csv"), "w", newline="") as f:
+            f.write("Student Number,Surname,Given Name,Group\n"
+                    "%s,Alpha,Ann,1\n%s,Beta,Bob,1\n%s,Gamma,Carl,2\n"
+                    % (ANN, BOB, CARL))
+        # The quiz is matched by the id, the lab by the names.  Section
+        # 1 drops the lowest question of the quiz.
+        with open(self.File("quiz.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,Q 1,Q 2\n%s,100,50\n%s,50,0\n%s,100,50\n"
+                    % (ANN, BOB, CARL))
+        columns = ('roster_columns:\n'
+                   '  id_column: "Student Number"\n'
+                   '  last_name_column: Surname\n'
+                   '  first_name_column: "Given Name"\n')
+        section = "section_column: Group\n"
+        def Write(columns, section):
+            self.Configure("class.yaml",
+                           "roster: class.csv\n" + columns + section +
+                           "output: grades.csv\n"
+                           "brightspace: brightspace.csv\n"
+                           "letter_grades: {A: 90, B: 80, C: 70, D: 60, F: 0}\n"
+                           "categories:\n"
+                           "  quiz:\n"
+                           "    weight: 50\n"
+                           "    file: quiz.csv\n"
+                           "    columns: 'Q *'\n"
+                           "    sections:\n"
+                           "      1: {drop_lowest: 1}\n"
+                           "  lab:\n"
+                           "    weight: 50\n"
+                           "    file: lab.csv\n"
+                           "    column: Lab\n")
+        Write(columns, section)
+        out = self.Course("-s", "Gamma, Carl", "class.yaml").stdout
+        # The results file repeats the columns of the roster as they
+        # are.
+        fields, rows = ReadCsv(self.File("grades.csv"))
+        self.assertEqual(fields, [
+            "Student Number", "Surname", "Given Name", "Group", "quiz", "lab",
+            "weight quiz", "weight lab", "Total", "Total w/o extra credit",
+            "Letter", "Notes"])
+        self.assertEqual(
+            [(r["Student Number"], r["Surname"], r["quiz"], r["lab"],
+              r["Total"], r["Letter"]) for r in rows],
+            [(ANN, "Alpha", "100.00", "90.00", "95.00", "A"),
+             (BOB, "Beta", "50.00", "60.00", "55.00", "F"),
+             (CARL, "Gamma", "75.00", "70.00", "72.50", "C")])
+        # The sections are those of the column "Group", and a student
+        # is found by the name of the roster.
+        self.assertIn("letter grades section 01: A 1  F 1", out)
+        self.assertRegex(out, r"Last Name\s+First Name\s+ID\s+Section\n"
+                              r"Gamma\s+Carl\s+100000003\s+02\n")
+        raw, header, rows = self.Brightspace()
+        self.assertEqual([row[:3] for row in rows],
+                         [["Alpha", "Ann", ANN], ["Beta", "Bob", BOB],
+                          ["Gamma", "Carl", CARL]])
+        os.remove(self.File("grades.csv"))
+        # Without "roster_columns" the roster is refused, as it is
+        # with a column that it does not have.
+        Write("", section)
+        self.Stops("class.yaml", "Roster needs id, last and first name"
+                                 " columns, found ['Student Number',")
+        Write(columns.replace("Student Number", "Student No"), section)
+        self.Stops("class.yaml", "Column 'Student No' not found in")
+        # Without "section_column" the roster has no section.
+        Write(columns, "")
+        self.Stops("class.yaml", "Category quiz has sections but the roster"
+                                 " has no 'Section' column")
+
+    def Lab(self, file, settings=""):
+        # A course with the lab only, read from this file.
+        self.Configure("lab.yaml",
+                       "roster: roster.csv\n"
+                       "output: grades.csv\n"
+                       "letter_grades: {A: 90, F: 0}\n"
+                       "categories:\n"
+                       "  lab:\n"
+                       "    weight: 100\n"
+                       "    file: %s\n"
+                       "    column: Lab\n%s" % (file, settings))
+
+    def test_header_row(self):
+        # The header row is the first row with a known name of an id,
+        # last name or email column.  A file without such a name needs
+        # "header_row", the number of the row as a spreadsheet counts
+        # it: the empty second row counts.
+        with open(self.File("odd.csv"), "w", newline="") as f:
+            f.write("Scores of the lab,Fall\n\nNumber,Family,Given,Lab\n"
+                    "%s,Alpha,Ann,90\n%s,Beta,Bob,60\n" % (ANN, BOB))
+        self.Lab("odd.csv", "    id_column: Number\n")
+        self.Stops("lab.yaml", "No header row found in")
+        self.Lab("odd.csv", "    id_column: Number\n    header_row: 3\n")
+        self.Course("lab.yaml")
+        self.assertEqual(self.Scores("lab"),
+                         ["90.00", "60.00", "0.00", "0.00", "0.00"])
+        os.remove(self.File("grades.csv"))
+        # A row above the header that holds such a name is taken for
+        # the header, unless "header_row" says where the header is.
+        for name, rows in (("word.csv", "Gamma,Carl,70\nDelta,Dana,80\n"
+                                        "Epsilon,Eve,86\n"),
+                           ("word-1.csv", "Alpha,Ann,90\nBeta,Bob,60\n")):
+            with open(self.File(name), "w", newline="") as f:
+                f.write("Report,ID\nLast Name,First Name,Lab\n" + rows)
+        self.Lab("word.csv")
+        self.assertNotEqual(self.Course("lab.yaml", check=False).returncode, 0)
+        self.assertFalse(os.path.exists(self.File("grades.csv")))
+        self.Lab("word.csv", "    header_row: 2\n")
+        self.Course("lab.yaml")
+        self.assertEqual(self.Scores("lab"),
+                         ["0.00", "0.00", "70.00", "80.00", "86.00"])
+        # Set for the category, it also holds for a section that reads
+        # another file, unless the section gives its own: the header
+        # of lab.csv is its first row.
+        for section in ("{file: word-1.csv}",
+                        "{file: lab.csv, header_row: 1}"):
+            self.Lab("word.csv", "    header_row: 2\n"
+                                 "    sections:\n"
+                                 "      1: %s\n" % section)
+            self.Course("lab.yaml")
+            self.assertEqual(self.Scores("lab"),
+                             ["90.00", "60.00", "70.00", "80.00", "86.00"],
+                             section)
+
+    def test_columns_that_identify_the_students(self):
+        # A file that calls the columns of the id, the names and the
+        # email otherwise names them, and "match" says by which of
+        # them the students are found.  Ann has a row with her id and
+        # another with her email; Bob has a name only, Carl an email
+        # only, Dana an id and a name.
+        with open(self.File("scores.csv"), "w", newline="") as f:
+            f.write("Student ID #,Family Name,Given Name,Contact,Lab\n"
+                    "%s,,,,90\n"
+                    ",,,ann.alpha@example.edu,50\n"
+                    ",Beta,Bob,,60\n"
+                    ",,,carl.gamma@example.edu,70\n"
+                    "%s,Delta,Dana,,80\n" % (ANN, DANA))
+        named = {"id_column": '"Student ID #"',
+                 "last_name_column": '"Family Name"',
+                 "first_name_column": '"Given Name"',
+                 "email_column": "Contact"}
+        def Write(match="", without=(), **other):
+            columns = dict(named, **other)
+            self.Lab("scores.csv", "    header_row: 1\n" + "".join(
+                "    %s: %s\n" % (key, value)
+                for key, value in sorted(columns.items())
+                if key not in without) + match)
+        # Every way that the file supports, the id first; then one
+        # way, or several in the order given.
+        for match, scores in (
+                ("", ["90.00", "60.00", "70.00", "80.00", "0.00"]),
+                ("    match: sid\n", ["90.00", "0.00", "0.00", "80.00", "0.00"]),
+                ("    match: name\n",
+                 ["0.00", "60.00", "0.00", "80.00", "0.00"]),
+                ("    match: email\n",
+                 ["50.00", "0.00", "70.00", "0.00", "0.00"]),
+                ("    match: [email, sid]\n",
+                 ["50.00", "0.00", "70.00", "80.00", "0.00"]),
+                ("    match: [sid, email]\n",
+                 ["90.00", "0.00", "70.00", "80.00", "0.00"])):
+            Write(match)
+            self.Course("lab.yaml")
+            self.assertEqual(self.Scores("lab"), scores, match)
+        os.remove(self.File("grades.csv"))
+        # Without the option that names it, a column is not found.
+        Write("    match: sid\n", without=["id_column"])
+        self.Stops("lab.yaml", "No id column in")
+        Write("    match: name\n", without=["last_name_column"])
+        self.Stops("lab.yaml", "No name columns in")
+        Write("    match: name\n", without=["first_name_column"])
+        self.Stops("lab.yaml", "No name columns in")
+        Write("    match: email\n", without=["email_column"])
+        self.Stops("lab.yaml", "No email column in")
+        # A column that the file does not have stops the run.
+        Write(id_column='"Student ID"')
+        self.Stops("lab.yaml", "Column 'Student ID' not found in")
+
+    def test_rows_skipped_after_the_header(self):
+        # Two rows follow the header before the students, as in an
+        # export with the maxima and the kinds of the questions.
+        # "skip_after_header" leaves them out; otherwise they are read
+        # as students, who match nobody on the roster.
+        with open(self.File("vevox.csv"), "w", newline="") as f:
+            f.write("First Name,Last Name,Email,Q1,Q2\n"
+                    "Maximum,Points,,100,100\n"
+                    "Kind,Question,,MC,MC\n"
+                    "Ann,Alpha,ann.alpha@example.edu,100,50\n"
+                    "Bob,Beta,bob.beta@example.edu,50,0\n")
+        def Run(skip):
+            self.Configure("vevox.yaml",
+                           "roster: roster.csv\n"
+                           "output: grades.csv\n"
+                           "letter_grades: {A: 90, F: 0}\n"
+                           "categories:\n"
+                           "  clickers:\n"
+                           "    weight: 100\n"
+                           "    file: vevox.csv\n"
+                           "    columns: 'Q*'\n" + skip)
+            out = self.Course("vevox.yaml").stdout
+            self.assertEqual(self.Scores("clickers")[:2], ["75.00", "25.00"])
+            return out
+        out = Run("    skip_after_header: 2\n")
+        self.assertRegex(out, r"clickers\s+2 rows,\s+2 score columns from"
+                              r" vevox\.csv\n")
+        self.assertNotIn("match nobody", out)
+        out = Run("    skip_after_header: 1\n")
+        self.assertRegex(out, r"clickers\s+3 rows,")
+        self.assertRegex(
+            out, r"clickers: 1 row of vevox\.csv match nobody on the roster:\n"
+                 r"\s+" + STUDENT + r"\n\s+Question\s+Kind\s+NA\s+NA\n")
+        out = Run("")
+        self.assertRegex(out, r"clickers\s+4 rows,")
+        self.assertRegex(
+            out, r"clickers: 2 rows of vevox\.csv match nobody on the roster:\n"
+                 r"\s+" + STUDENT + r"\n\s+Points\s+Maximum\s+NA\s+NA\n"
+                 r"\s+Question\s+Kind\s+NA\s+NA\n")
+
+    def test_score_columns_and_their_maxima(self):
+        # "columns" takes a list of patterns, "exclude_columns" leaves
+        # columns out, and "max" can give a maximum per column.
+        with open(self.File("items.csv"), "w", newline="") as f:
+            f.write("OrgDefinedId,HW 1,HW 2,HW 3,Quiz 1,Quiz 2,Practice 1\n"
+                    "%s,10,5,20,4,10,0\n%s,5,10,0,2,5,50\n" % (ANN, BOB))
+        maxima = ('{"HW 1": 10, "HW 2": 10, "HW 3": 20, "Quiz 1": 4,'
+                  ' "Quiz 2": 10}')
+        def Run(settings, check=True):
+            self.Configure("items.yaml",
+                           "roster: roster.csv\n"
+                           "output: grades.csv\n"
+                           "letter_grades: {A: 90, F: 0}\n"
+                           "categories:\n"
+                           "  work:\n"
+                           "    weight: 100\n"
+                           "    file: items.csv\n" + settings)
+            if not check: return None
+            out = self.Course("items.yaml").stdout
+            return out, self.Scores("work")[:2]
+        # Ann has 100, 50, 100 in the homework and 100, 100 in the
+        # quizzes; Bob 50, 100, 0 and 50, 50.
+        for columns in ('    columns: ["HW *", "Quiz *"]\n',
+                        '    columns: "* *"\n'
+                        '    exclude_columns: "Practice *"\n'):
+            out, scores = Run(columns + "    max: %s\n" % maxima)
+            self.assertEqual(scores, ["90.00", "50.00"], columns)
+            self.assertRegex(out, r"work\s+2 rows,\s+5 score columns from")
+        out, scores = Run('    columns: "* *"\n'
+                          '    exclude_columns: ["Practice *", "Quiz *"]\n'
+                          '    max: %s\n' % maxima)
+        self.assertEqual(scores, ["83.33", "50.00"])
+        # A column without a maximum is not an item.
+        out, scores = Run('    columns: "HW *"\n'
+                          '    max: {"HW 1": 10, "HW 2": 10}\n')
+        self.assertEqual(scores, ["75.00", "75.00"])
+        self.assertIn("work: 1 column with no points ignored", out)
+        os.remove(self.File("grades.csv"))
+        # No column at all stops the run.
+        Run('    columns: "HW *"\n    exclude_columns: "HW *"\n', check=False)
+        self.Stops("items.yaml", "No score columns left for work")
+        Run('    columns: "Exam *"\n', check=False)
+        self.Stops("items.yaml", "No column matches 'Exam *' in")
+
+    def test_blank_and_not_assigned_items(self):
+        # In the homework Dana has "--" for HW 2, which was not
+        # assigned to her, and Eve left HW 3 blank.  An item that was
+        # not assigned is ignored and a blank one is a 0, unless
+        # "not_assigned" and "missing_item" say otherwise.
+        def Run(settings="", top=""):
+            self.Configure("homework.yaml",
+                           "roster: roster.csv\n"
+                           "output: grades.csv\n" + top +
+                           "letter_grades: {A: 90, F: 0}\n"
+                           "categories:\n"
+                           "  homework:\n"
+                           "    weight: 100\n"
+                           "    file: homework-pearson.csv\n"
+                           "    match: name\n"
+                           "    columns: 'HW *'\n"
+                           "    max_row: 'Assigned Points:'\n" + settings +
+                           "aliases:\n"
+                           "  - {student: 100000002, name: \"Beta, Robert\"}\n")
+            self.Course("homework.yaml")
+            return self.Scores("homework")
+        self.assertEqual(Run(), ["100.00", "33.33", "80.00", "75.00", "66.67"])
+        self.assertEqual(Run("    missing_item: ignore\n"),
+                         ["100.00", "33.33", "80.00", "75.00", "100.00"])
+        self.assertEqual(Run("    not_assigned: zero\n"),
+                         ["100.00", "33.33", "80.00", "50.00", "66.67"])
+        # At the top level "not_assigned" lists the texts that mark
+        # such an item, in place of "--".  With "EX" for Eve's HW 3:
+        path = self.File("homework-pearson.csv")
+        with open(path, newline="") as f: text = f.read()
+        blank = "eve.epsilon@stonybrook.edu,10,10,"
+        self.assertIn(blank, text)
+        with open(path, "w", newline="") as f:
+            f.write(text.replace(blank, blank + "EX"))
+        self.assertEqual(Run(), ["100.00", "33.33", "80.00", "75.00", "66.67"])
+        self.assertEqual(Run(top='not_assigned: ["--", "EX"]\n'),
+                         ["100.00", "33.33", "80.00", "75.00", "100.00"])
+        self.assertEqual(Run(top='not_assigned: ["EX"]\n'),
+                         ["100.00", "33.33", "80.00", "50.00", "100.00"])
+
+    def test_alias_with_several_names(self):
+        # Bob is "Robert" in the homework and "Rob" in the quiz: one
+        # alias gives both names with "names".
+        with open(self.File("quiz.csv"), "w", newline="") as f:
+            f.write("Last Name,First Name,Quiz\nAlpha,Ann,100\nBeta,Rob,40\n")
+        def Run(alias):
+            self.Configure("names.yaml",
+                           "roster: roster.csv\n"
+                           "output: grades.csv\n"
+                           "letter_grades: {A: 90, F: 0}\n"
+                           "categories:\n"
+                           "  homework:\n"
+                           "    weight: 50\n"
+                           "    file: homework-pearson.csv\n"
+                           "    match: name\n"
+                           "    columns: 'HW *'\n"
+                           "    max_row: 'Assigned Points:'\n"
+                           "  quiz:\n"
+                           "    weight: 50\n"
+                           "    file: quiz.csv\n"
+                           "    column: Quiz\n"
+                           "aliases:\n"
+                           "  - student: 100000002\n" + alias)
+            out = self.Course("names.yaml").stdout
+            fields, rows = self.Grades()
+            return out, (rows[BOB]["homework"], rows[BOB]["quiz"])
+        out, scores = Run('    names: ["Beta, Robert", "Beta, Rob"]\n')
+        self.assertEqual(scores, ("33.33", "40.00"))
+        self.assertNotIn("quiz: 1 row of quiz.csv match nobody", out)
+        out, scores = Run('    name: "Beta, Robert"\n')
+        self.assertEqual(scores, ("33.33", "0.00"))
+        self.assertRegex(
+            out, r"quiz: 1 row of quiz\.csv match nobody on the roster:\n"
+                 r"\s+" + STUDENT + r"\n\s+Beta\s+Rob\s+NA\s+NA\n")
+
+    @unittest.skipUnless(HAVE_MATPLOTLIB, "matplotlib is not installed")
+    def test_plots_without_categories(self):
+        # "plot_categories: false" leaves out the figures of the
+        # categories and keeps those of the totals and of the letters.
+        path = self.File("course.yaml")
+        with open(path) as f: text = f.read()
+        with open(path, "w") as f: f.write("plot_categories: false\n" + text)
+        self.Course("course.yaml")
+        names = set(os.listdir(self.File("plots")))
+        for name in ("total.png", "total-cumulative.png",
+                     "lettergrades-counts.png", "scatter-homework-lab.png"):
+            self.assertIn("t_" + name, names)
+        for name in ("midterm.png", "homework.png", "lab.png", "bonus.png",
+                     "homework-items.png"):
+            self.assertNotIn("t_" + name, names)
 
 
 if __name__ == "__main__":

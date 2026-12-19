@@ -2,7 +2,7 @@
 
 Scripts to grade the exams produced by
 [exam-writer](https://github.com/SBU-Physics-For-Life-Science/exam-writer)
-and, eventually, the whole course.
+and the whole course.
 
 ## exam-grader.py
 
@@ -77,9 +77,9 @@ homework, clickers, extra credit, ...) into a total and a letter grade
 for every student on the roster.  Everything is described in a YAML
 file; `course-grader-example.yaml` is a documented example.
 
-**Work in progress.** The grader has been tested on the grades of
-PHY122 Spring 2026 (the example file is not that configuration).  It
-will be finalized with the grades of PHY121 Fall 2026.
+The grader was tested on the grades of PHY122 Spring 2026 and used
+for those of PHY121 Fall 2026.  The example file is the configuration
+of neither course.
 
 ```
 usage: course-grader.py [-h] [-s WHO] [-n] config
@@ -107,17 +107,44 @@ Mastering Physics and Vevox write "Score" or "Response" above every
 score and the names of the assignments or questions on another row,
 and these names must first be put on the header row by hand.
 Students are matched by id when the file has one, otherwise by name;
-`aliases` map a student to a different name used in a file.
+`aliases` map a student to a different name used in a file, or to
+several with `names`.
 A category can have `sections` with different settings for the
 students of each section of the roster: another file, other columns
 or another number of dropped scores.  A category that is an exam is
 marked with `exam: true`.
+
+The header row of a score file is the first row with a cell that is
+a name the script knows for the column of the ids, the last names or
+the emails, such as `OrgDefinedId`, `Student ID`, `Last Name` or
+`Email`.  The example lists these names.  A file that calls its
+columns otherwise names them with `id_column`, `last_name_column`,
+`first_name_column` and `email_column`.  `header_row` gives the
+number of the header row, the first row of the file being 1, when it
+is not found this way: the file has none of the known names, which
+stops the run with `No header row found`, or a row above the header
+holds one.  The roster has the names of its columns on its first
+row.  `roster_columns` names the columns with the ids and the names
+of the students when the roster calls them otherwise.
 
 The score of a category is the average, in percent, of its items
 after the drops.  The total is the sum of score × weight; the weights
 of extra-credit categories add on top of 100.  A student missing from
 a file gets 0 in that category and is listed in the printout, as are
 the rows of a file that match nobody on the roster.
+
+The letter is the one of the highest bound of `letter_grades` that
+the total reaches.  The total is first rounded, a half going up, to
+`round_digits` decimals or to `round_significant` significant digits:
+with two significant digits 89.5 becomes 90, 9.47 becomes 9.5 and
+104.6 becomes 100.  Give one of the two, or none for no rounding.
+When the total is rounded both results are kept.  The results file
+has `Total`, which is not rounded, with `Letter Without Rounding`,
+the letter that it would give, and `Rounded Total` with `Letter`, the
+letter of the student.  The Excel file has the same, by formula and
+as the script has them.  The file for Brightspace has the rounded
+total.  The printout lists the students whose letter the rounding
+changes.
 
 Every list of students in the printout is a table.  Its first row
 names the columns, which always start with `Last Name`, `First Name`,
@@ -147,7 +174,9 @@ itself from the scores.  No Python module is needed to write it.
   the sum of the scores times their weights.  The letter is looked up
   on the scale of the sheet `Scale` for the rounded total, unless an
   exception or `missed_letter` forces one, which `Forced Letter`
-  holds.  A weight that is not the one of the configuration is yellow.
+  holds.  When the total is rounded, `Letter Without Rounding` is the
+  letter of the total as it is.  A weight that is not the one of the
+  configuration is yellow.
 - Then comes a sheet per category, with a row per student: the scores
   as the file has them, each as a percent of its maximum, and the
   score of the category as the mean of the percents without the lowest
@@ -228,7 +257,7 @@ items are the categories under their `title`, then `Total` and
 
 ```
 Last Name,First Name,OrgDefinedId,Midterm Points Grade <Numeric MaxPoints:12>,Homework Points Grade <Numeric MaxPoints:100>,Total Points Grade <Numeric MaxPoints:100>,Letter Text Grade,End-of-Line Indicator
-Doe,Jane,100000001,9,88.83,84.2,A-,#
+Doe,Jane,100000001,9,88.83,84,A-,#
 ```
 
 An exam (`exam: true`, a single column worth a whole number of
@@ -237,9 +266,10 @@ cell of a category that is excluded for a student is empty, and the
 minus of a letter is written as a hyphen.  An item with the same name
 in Brightspace receives the grades; to create the others, tick
 "Create new grade item when an unrecognized item is referenced" in
-the import.  A total above 100, which extra credit allows, is written
-as 100 in this file, and the printout lists the students concerned;
-the results file keeps their full total.
+the import.  `Total` is the rounded total when the total is rounded.
+A total above 100, which extra credit allows, is written as 100 in
+this file, and the printout lists the students concerned; the results
+file keeps their full total.
 
 The printout ends with lists of students to look at before the grades
 are final.  After the four columns above, every row gives the total
@@ -272,10 +302,21 @@ and the letter:
   count.  The row gives the file, how many of its items hold a score
   above 0 for the student, and the score of the category that counts
   now.  The scores that an exception counts with `add` are left out;
+- when the total is rounded, the students whose letter the rounding
+  changes, with the rounded total and the letter without the rounding;
 - the students that a bump of `near_bound` points (default 0.5) would
-  move to a higher letter;
+  move to a higher letter, with the points needed.  When the total is
+  rounded the list counts with the rounding: a row gives the rounded
+  total too, and the points needed go up to the lowest total that is
+  rounded to the bound of that letter or above, 89.5 for a bound of 90
+  with whole numbers;
 - with `brightspace`, the students with a total above 100, which that
   file gives as 100.
 
 PyYAML is used when installed; otherwise a small built-in reader
 handles the configuration.
+
+## Future work
+
+The plan is to look at refactoring the code, particularly
+`exam-grader.py`, because it is very long.
