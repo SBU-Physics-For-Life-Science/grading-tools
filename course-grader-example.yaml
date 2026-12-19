@@ -1,7 +1,8 @@
 # Example configuration for course-grader.py.
 #
 # File names are relative to the folder holding this file.  Copy it
-# next to the score files of the course and edit it.
+# next to the score files of the course and edit it. PyYAML is required
+# (python -m pip install PyYAML); matplotlib is optional for plots.
 
 # The roster exported from Brightspace (OrgDefinedId, Username, Last
 # Name, First Name, Section) or Blackboard (Student ID, ...).  Every
@@ -61,11 +62,14 @@ scatter: [[homework, final], [clickers, final], [midterm1, final]]
 #   Letter Text Grade                               A, A-, B+, ...
 # The cell of a category excluded for a student is empty.  "Total" is
 # the rounded total when the total is rounded.  A total above 100
-# (extra credit) is written as 100 in this file only, and the
-# printout lists the students concerned.  An item with the same
+# (extra credit) is capped at 100 ONLY for this Brightspace export
+# when brightspace_cap_total: true. The main CSV and Excel retain
+# the full total. Set the option to false for an uncapped export.
+# The printout lists the students concerned.  An item with the same
 # name in Brightspace receives the grades, and the import can create
 # the others.  Leave the line out for no such file.
 brightspace: phy122-2026-grades-brightspace.csv
+brightspace_cap_total: true
 
 # "dropped_scores" names the files with the scores that were dropped
 # as the lowest of a category ("drop_lowest"), to be checked against
@@ -125,11 +129,34 @@ letter_grades: {A: 90, "A−": 82.5, B+: 75, B: 70, "B−": 65, C+: 60, C: 55, "
 round_digits: 0
 # round_significant: 2             # in place of round_digits
 
+# Independent passing requirements. This example uses 45% (the D
+# threshold on the example scale); CONFIRM BOTH minimums with the actual
+# course policy before final grading. The component percentage is
+# 100 times its weighted regular contribution / its effective regular
+# weight. In this example, extra credit contributes to the overall
+# grade only, not to the passing requirements.
+# It is checked before rounding. F overrides a passing total if either
+# requirement fails. An explicit exception letter (e.g. I) takes precedence.
+# The separate missed-lab rule below also applies.
+passing_requirements:
+  lecture:
+    categories: [midterm1, midterm2, final, homework, clickers]
+    minimum: 45
+    letter: F
+  lab:
+    categories: [lab]
+    minimum: 45
+    letter: F
+
+# Additional allowed manual letters (beyond letter_grades):
+allowed_extra_letters: [I]
+
 # The categories.  For each one:
 #   weight        in percent of the total; the regular weights should
-#                 add up to 100
+#                 add up to exactly 100; otherwise grading stops
 #   extra_credit  true for a bonus category: its weight is added on top
-#                 of the 100% and never receives a redistributed weight
+#                 of the 100% and never receives a redistributed weight.
+#                 Excluding extra credit does not redistribute its weight.
 #   exam          true for an exam.  Its histogram has one bar per
 #                 point, and the printout lists the students with a
 #                 zero in an exam apart from those with a zero in the
@@ -154,7 +181,9 @@ round_digits: 0
 #                 named by "dropped_scores" list them
 #   match         how the file names the students: sid, name, email, or
 #                 a list tried in that order (default: every way the
-#                 file supports, id first)
+#                 file supports, id first). A nonempty matching ID is
+#                 authoritative; conflicting IDs or ambiguous name/email
+#                 matches are refused. Duplicate score IDs are refused.
 #   header_row    the number of the header row, the first row of the
 #                 file being 1 as in a spreadsheet, when it is not
 #                 found automatically.  The header row is taken to be
@@ -175,6 +204,12 @@ round_digits: 0
 #                 columns has a known name also needs "header_row"
 #   exclude_columns  pattern(s) of columns to leave out of "columns"
 #   missing_item  "zero" (default) or "ignore" for an item left blank
+#                 (blank, "-", N/A, n/a). Unknown or nonfinite values
+#                 stop the run; negative values are invalid.
+#   no_items      policy if no scored items remain after drops/ignores:
+#                 "error" (default), "zero" or "ignore" (exclude)
+#   allow_above_max  true suppresses warnings for >maximum scores;
+#                 those scores are never automatically capped.
 #   not_assigned  "ignore" (default) or "zero" for Pearson's "--", an
 #                 item that was not assigned to the student.  At the
 #                 top level, outside the categories, "not_assigned"
@@ -186,6 +221,9 @@ round_digits: 0
 #                 column, or "section_column" at the top level): another
 #                 file, other columns, another number of drops, ...  A
 #                 section that is not listed keeps the settings above.
+#                 Section labels 01, 1 and 1.0 are equivalent. Quote
+#                 leading-zero labels in YAML. Section overrides may not
+#                 set weight, title, exam or extra_credit.
 #                 A student is read from the file of their own section
 #                 only; the printout lists the students with scores in
 #                 the file of another section, which do not count
@@ -196,9 +234,13 @@ round_digits: 0
 #                 student missed (the labs not done), and
 #   missed_min    how many it takes to be listed (default 1): the
 #                 printout lists the students who missed that many or
-#                 more, with their total and letter.  An empty cell is
-#                 no missed item; a cell that is not a number stops the
-#                 run with an error
+#                 more, with their total and letter. Counts must be
+#                 nonnegative integers. With an active missed-letter rule,
+#                 a missing row or blank count stops the run, unless
+#                 a manual letter is supplied or the category is explicitly
+#                 excluded.
+#   blank_missed   "error" (default) or "zero" if the lab export
+#                 explicitly represents zero missed items with a blank
 #   missed_letter the letter grade of the students who missed that many
 #                 or more, whatever their total, e.g. F when missing 3
 #                 labs fails the course.  It must be a letter of
@@ -225,10 +267,10 @@ categories:
   final:
     title: Final
     exam: true
-    weight: 20
+    weight: 23
     file: final-results.csv        # from exam-grader.py
     column: Score
-    max: 23
+    max: 20
   lab:
     title: Lab
     weight: 25
@@ -236,7 +278,8 @@ categories:
     column: Lab
     missed_column: "Missed Labs"   # the number of labs the student missed
     missed_min: 3                  # the printout lists who missed 3 or more
-    # missed_letter: F             # ... and they get an F in the course
+    missed_letter: F               # missing 3 or more labs fails the course
+    blank_missed: error             # change to zero only if blank means no missed labs
   homework:
     title: Homework
     weight: 12
@@ -283,9 +326,10 @@ aliases:
 
 # Exceptions for single students.  Each may have:
 #   note          copied to the output
-#   exclude       categories not counted; their weight goes to the
+#   exclude       categories not counted; regular weight goes to the
 #                 other regular categories in proportion to their
-#                 weights, unless "redistribute" says otherwise
+#                 weights, unless "redistribute" says otherwise.
+#                 Use explicit targets to preserve the lab's weight.
 #   redistribute  either the new weights of some categories, as
 #                 {midterm1: 24, homework: 20}: with the others they
 #                 must still add up to the course's 100; or a list of
@@ -303,21 +347,26 @@ aliases:
 #                 are averaged with the items of the student's own
 #                 section, and the lowest ones are dropped among all of
 #                 them.  Use "drop" for the items of the own section
-#                 from before the move, which count as 0 otherwise
+#                 from before the move, which count as 0 otherwise.
+#                 To drop an added item specifically, use its full label,
+#                 e.g. "Lecture 1 (section 02)"; globs can match both.
 #   set           {category: score} sets a score (in percent) by hand
-#   letter        forces the letter grade (I, F, ...).  The printout
+#   letter        forces an allowed letter grade (I, F, ...), overriding
+#                 automatic failure rules. Conflicting exceptions are refused.
+#                 The printout
 #                 lists the students with a letter that is not in
 #                 "letter_grades", such as I, with their notes
 # The printout lists the students who have a score of zero in a
-# category other than extra credit and no exception here.
+# category other than extra credit, even when they have an exception.
 exceptions:
   - student: "Doe Martinez, Jane"
     note: "Missed midterm 2 (excused); weight moved to midterm 1 and homework"
     exclude: [midterm2]
     redistribute: {midterm1: 24, homework: 20}
   - student: 100000003
-    note: "Missed midterm 1; weight spread over the other categories"
+    note: "Missed midterm 1; weight spread over the other lecture categories"
     exclude: [midterm1]
+    redistribute: [midterm2, final, homework, clickers]
   - student: "Smith, John"
     note: "Two homeworks dropped (documented absence)"
     drop_lowest: {homework: 2}

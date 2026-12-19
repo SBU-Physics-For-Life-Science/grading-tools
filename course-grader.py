@@ -37,122 +37,32 @@ parser.add_argument("-n", "--dry-run", dest="dryRun", action="store_true",
 options = parser.parse_args()
 
 ###########################################################
-# A tiny YAML reader, used only if PyYAML is not installed.  It reads
-# the subset of YAML that the configuration needs: nested mappings
-# and lists by indentation, inline [lists] and {mappings}, quoted or
-# plain scalars, numbers, true/false/null, and "#" comments.
-def StripComment(line):
-    quote = None
-    for i, c in enumerate(line):
-        if quote:
-            if c == quote: quote = None
-        elif c in "\"'": quote = c
-        elif c == "#" and (i == 0 or line[i-1] in " \t"): return line[:i]
-    return line
-
-def SplitFlow(text):
-    # Split "a, b, [c, d], {e: f}" on the commas at depth zero.
-    items, depth, quote, current = [], 0, None, ""
-    for c in text:
-        if quote:
-            current += c
-            if c == quote: quote = None
-        elif c in "\"'": quote = c; current += c
-        elif c in "[{": depth += 1; current += c
-        elif c in "]}": depth -= 1; current += c
-        elif c == "," and depth == 0: items.append(current); current = ""
-        else: current += c
-    if current.strip(): items.append(current)
-    return [i.strip() for i in items]
-
-def SplitKey(text):
-    # Split "key: value" at the first ": " (or a trailing ":").
-    quote = None
-    for i, c in enumerate(text):
-        if quote:
-            if c == quote: quote = None
-        elif c in "\"'": quote = c
-        elif c == ":" and (i+1 == len(text) or text[i+1] in " \t"):
-            return ParseScalar(text[:i].strip()), text[i+1:].strip()
-    return None, None
-
-def ParseScalar(text):
-    if text == "" or text in ("null", "~"): return None
-    if text[0] in "\"'" and text[-1] == text[0] and len(text) > 1:
-        return text[1:-1]
-    if text[0] == "[" and text[-1] == "]":
-        return [ParseScalar(i) for i in SplitFlow(text[1:-1])]
-    if text[0] == "{" and text[-1] == "}":
-        out = dict()
-        for item in SplitFlow(text[1:-1]):
-            key, value = SplitKey(item)
-            out[key] = ParseScalar(value)
-        return out
-    if text in ("true", "True", "yes"): return True
-    if text in ("false", "False", "no"): return False
-    try: return int(text)
-    except ValueError: pass
-    try: return float(text)
-    except ValueError: pass
-    return text
-
-def ParseBlock(lines, pos, indent):
-    # lines is a list of (indent, text); returns (value, next position).
-    if lines[pos][1].startswith("- ") or lines[pos][1] == "-":
-        out = list()
-        while pos < len(lines) and lines[pos][0] == indent \
-                and (lines[pos][1].startswith("- ") or lines[pos][1] == "-"):
-            item = lines[pos][1][1:].strip()
-            if item == "":
-                value, pos = ParseBlock(lines, pos+1, lines[pos+1][0])
-            else:
-                key, rest = SplitKey(item)
-                if key is not None and item[0] not in "[{\"'":
-                    # A mapping that starts on the dash line.
-                    lines[pos] = (indent+2, item)
-                    value, pos = ParseBlock(lines, pos, indent+2)
-                else:
-                    value = ParseScalar(item); pos += 1
-            out.append(value)
-        return out, pos
-    out = dict()
-    while pos < len(lines) and lines[pos][0] == indent \
-            and not lines[pos][1].startswith("- "):
-        key, rest = SplitKey(lines[pos][1])
-        if key is None:
-            raise RuntimeError("Cannot read configuration line: %s"
-                               % lines[pos][1])
-        pos += 1
-        if rest == "":
-            if pos < len(lines) and (lines[pos][0] > indent or (
-                    lines[pos][0] == indent and lines[pos][1].startswith("- "))):
-                value, pos = ParseBlock(lines, pos, lines[pos][0])
-            else:
-                value = None
-        else:
-            value = ParseScalar(rest)
-        out[key] = value
-    return out, pos
-
+# Use one YAML parser, refusing duplicate keys rather than silently
+# replacing an earlier grade or exception.
 def LoadYaml(path):
-    with io.open(path, "r", encoding="utf-8") as f:
-        text = f.read()
     try:
         import yaml
-        return yaml.safe_load(text)
-    except ImportError:
+    except ImportError as exc:
+        raise RuntimeError("PyYAML is required (python -m pip install PyYAML)") from exc
+
+    class UniqueLoader(yaml.SafeLoader):
         pass
-    lines = list()
-    for raw in text.splitlines():
-        line = StripComment(raw.replace("\t", "    ")).rstrip()
-        if line.strip() == "" or line.strip() == "---": continue
-        lines.append((len(line) - len(line.lstrip(" ")), line.strip()))
-    if not lines: return dict()
-    value, pos = ParseBlock(lines, 0, lines[0][0])
-    if pos != len(lines):
-        raise RuntimeError("Cannot read configuration line: %s"
-                           % lines[pos][1])
-    return value
+
+    def UniqueMapping(loader, node):
+        loader.flatten_mapping(node)
+        result = {}
+        for keyNode, valueNode in node.value:
+            key = loader.construct_object(keyNode)
+            if key in result:
+                raise RuntimeError("Duplicate YAML key %r at line %d" %
+                                   (key, keyNode.start_mark.line + 1))
+            result[key] = loader.construct_object(valueNode)
+        return result
+
+    UniqueLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, UniqueMapping)
+    with io.open(path, "r", encoding="utf-8-sig") as f:
+        return yaml.load(f, Loader=UniqueLoader)
 
 ###########################################################
 # Helpers to identify students in the files.  Files may name a student
@@ -167,6 +77,39 @@ EMAIL_COLUMNS = ["Email", "EMAIL", "E-mail", "Email Address"]
 
 def Warn(*args):
     print("WARNING:", *args)
+
+def CheckKeys(mapping, allowed, where):
+    if not isinstance(mapping, dict):
+        raise RuntimeError("%s must be a mapping" % where)
+    unknown = set(mapping) - set(allowed)
+    if unknown:
+        raise RuntimeError("%s: unknown key(s) %s" %
+                           (where, ", ".join(sorted(map(str, unknown)))))
+
+def NumberValue(value, where, minimum=0, maximum=None):
+    if isinstance(value, bool):
+        raise RuntimeError("%s must be a number, not %r" % (where, value))
+    try:
+        v = float(value)
+    except (ValueError, TypeError, OverflowError):
+        raise RuntimeError("%s must be a number, not %r" % (where, value))
+    if not math.isfinite(v) or v < minimum or (maximum is not None and v > maximum):
+        raise RuntimeError("%s: invalid value %r" % (where, value))
+    return v
+
+def NonnegativeInteger(value, where):
+    if type(value) is not int or value < 0:
+        raise RuntimeError("%s must be a nonnegative integer, not %r" %
+                           (where, value))
+    return value
+
+def StringList(value, where, scalar=False):
+    if scalar and isinstance(value, str): value = [value]
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise RuntimeError("%s must be a list of nonempty strings" % where)
+    if len(set(value)) != len(value):
+        raise RuntimeError("%s contains duplicate entries" % where)
+    return value
 
 def FindColumn(fields, candidates, wanted=None):
     if wanted is not None:
@@ -192,14 +135,17 @@ def NameFromEmail(email):
 
 NOT_ASSIGNED = ["--"]
 
-def ParseNumber(text):
-    # Returns a float, or None if the cell holds no number.
+MISSING_VALUES = {"", "-", "N/A", "n/a"}
+
+def ParseNumber(text, where="score"):
+    # Missing and unassigned markers are explicit; every other cell
+    # must contain a finite, nonnegative number. A trailing '%' is
+    # accepted as before (the configured maximum defines the units).
     if text is None: return None
-    text = text.strip().replace("%", "")
-    if text in ("", "-", "nan", "NaN", "N/A", "n/a") or text in NOT_ASSIGNED:
-        return None
-    try: return float(text)
-    except ValueError: return None
+    text = str(text).strip()
+    if text in MISSING_VALUES or text in NOT_ASSIGNED: return None
+    if text.endswith("%"): text = text[:-1].strip()
+    return NumberValue(text, where)
 
 def NotAssigned(text):
     # Pearson writes "--" for an item that was not assigned to the
@@ -248,11 +194,14 @@ class Roster:
     def __init__(self, path, spec):
         self.fields = list()
         self.student = list()
-        with io.open(path, "r", encoding="utf-8-sig", errors="ignore",
+        with io.open(path, "r", encoding="utf-8-sig",
                      newline="") as f:
             reader = csv.DictReader(f)
-            self.fields = [k for k in reader.fieldnames
-                           if k is not None and k.strip() != ""]
+            if not reader.fieldnames:
+                raise RuntimeError("Empty roster: %s" % path)
+            CheckHeader(reader.fieldnames, 1, path)
+            self.fields = [k for k in reader.fieldnames if k.strip()]
+            seen = set()
             idCol = FindColumn(self.fields, ID_COLUMNS, spec.get("id_column"))
             lastCol = FindColumn(self.fields, LAST_COLUMNS,
                                  spec.get("last_name_column"))
@@ -262,14 +211,24 @@ class Roster:
                 raise RuntimeError("Roster needs id, last and first name"
                                    " columns, found %s" % self.fields)
             for row in reader:
+                if None in row or any(v is None for v in row.values()):
+                    raise RuntimeError("Malformed roster row %d in %s" %
+                                       (reader.line_num, path))
                 sid = NormalizeId(row[idCol])
-                if sid == "": continue
+                if not sid or sid in seen:
+                    raise RuntimeError("Empty or duplicate roster ID %r on row %d in %s" %
+                                       (sid, reader.line_num, path))
+                if not row[lastCol].strip() or not row[firstCol].strip():
+                    raise RuntimeError("Missing roster name for ID %s" % sid)
+                seen.add(sid)
                 self.student.append({
                     "SID": sid,
                     "LASTNAME": row[lastCol].strip(),
                     "FIRSTNAME": row[firstCol].strip(),
                     "NAME": NormalizeName(row[lastCol], row[firstCol]),
                     "row": row})
+        if not self.student:
+            raise RuntimeError("Roster contains no students")
         print("Students on roster", len(self.student))
 
     def AddAlias(self, who, name):
@@ -278,8 +237,14 @@ class Roster:
             raise RuntimeError("Alias for unknown student %r" % who)
         if "," not in str(name):
             raise RuntimeError("Alias %r must be written 'Last, First'" % name)
-        student.setdefault("ALIASES", list()).append(
-            NormalizeName(*str(name).split(",", 1)))
+        alias = NormalizeName(*str(name).split(",", 1))
+        if not all(alias):
+            raise RuntimeError("Alias must have both names: %r" % name)
+        for other in self.student:
+            if other is not student and alias in [other["NAME"]] + other.get("ALIASES", []):
+                raise RuntimeError("Alias %r collides with student %s" % (name, other["SID"]))
+        if alias != student["NAME"] and alias not in student.get("ALIASES", []):
+            student.setdefault("ALIASES", list()).append(alias)
 
     def Find(self, who):
         # Find a student by id or by "Last, First" (case insensitive).
@@ -288,8 +253,11 @@ class Roster:
             if s["SID"] == NormalizeId(who): return s
         if "," in who:
             name = NormalizeName(*who.split(",", 1))
-            for s in self.student:
-                if s["NAME"] == name: return s
+            matches = [s for s in self.student
+                       if name in [s["NAME"]] + s.get("ALIASES", [])]
+            if len(matches) > 1:
+                raise RuntimeError("Ambiguous student name %r; use their ID" % who)
+            if matches: return matches[0]
         return None
 
 ###########################################################
@@ -303,7 +271,7 @@ class ScoreTable:
         self.name = name
         self.path = path
         self.spec = spec
-        with io.open(path, "r", encoding="utf-8-sig", errors="ignore",
+        with io.open(path, "r", encoding="utf-8-sig",
                      newline="") as f:
             lines = [[c.strip() for c in row] for row in csv.reader(f)]
         header = spec.get("header_row")
@@ -313,13 +281,34 @@ class ScoreTable:
                     header = i + 1; break
             if header is None:
                 raise RuntimeError("No header row found in " + path)
+        if type(header) is not int or not 1 <= header <= len(lines):
+            raise RuntimeError("Invalid header_row %r in %s" % (header, path))
         self.fields = lines[header-1]
         CheckHeader(self.fields, header, path)
+        if set(self.fields).intersection({"_row_number", "_keys", "_sid", "_owner"}):
+            raise RuntimeError("Reserved internal column name in %s" % path)
         data = lines[header + spec.get("skip_after_header", 0):]
-        self.rows = [dict(zip(self.fields, r)) for r in data if any(r)]
+        self.rows = []
+        for n, r in enumerate(data, header + spec.get("skip_after_header", 0) + 1):
+            if not any(r): continue
+            if len(r) != len(self.fields):
+                raise RuntimeError("Malformed score row %d in %s: %d fields, expected %d" %
+                                   (n, path, len(r), len(self.fields)))
+            row = dict(zip(self.fields, r))
+            row["_row_number"] = n
+            self.rows.append(row)
         self.items = self.SelectItems(path)
+        if not self.rows:
+            raise RuntimeError("No student score rows in %s" % path)
         self.SelectMissed(path)
         self.BuildIndex(path)
+        # Validate all selected scores, even unused rows or dropped items.
+        for row in self.rows:
+            for column, maximum in self.items:
+                where = "%s row %d column %r" % (path, row["_row_number"], column)
+                value = ParseNumber(row.get(column), where)
+                if value is not None and value > maximum and not spec["allow_above_max"]:
+                    Warn("%s: score %g exceeds maximum %g" % (where, value, maximum))
         print("%-12s %4d rows, %3d score column%s from %s"
               % (name, len(self.rows), len(self.items),
                  "" if len(self.items) == 1 else "s", os.path.basename(path)))
@@ -341,7 +330,11 @@ class ScoreTable:
                 raise RuntimeError("No column matches '%s' in %s" % (p, path))
             columns += [m for m in matched if m not in columns]
         excluded = spec.get("exclude_columns") or list()
-        if isinstance(excluded, str): excluded = [excluded]
+        excluded = StringList(excluded, "%s exclude_columns" % self.name, scalar=True)
+        for pattern in excluded:
+            if not any(fnmatch.fnmatchcase(c, pattern) for c in columns):
+                raise RuntimeError("%s: exclude_columns pattern %r matches no selected column" %
+                                   (self.name, pattern))
         columns = [c for c in columns
                    if not any(fnmatch.fnmatchcase(c, e) for e in excluded)]
         if not columns:
@@ -355,15 +348,25 @@ class ScoreTable:
         if "max_row" in spec:
             label = str(spec["max_row"])
             rows = [r for r in self.rows if label in r.values()]
-            if not rows:
-                raise RuntimeError("No row labelled '%s' in %s" % (label, path))
-            for c in columns: maxima[c] = ParseNumber(rows[0].get(c))
+            if len(rows) != 1:
+                raise RuntimeError("Expected one row labelled '%s' in %s, found %d" %
+                                   (label, path, len(rows)))
+            for c in columns:
+                maxima[c] = ParseNumber(rows[0].get(c), "%s maximum for %s" % (path, c))
             self.rows = [r for r in self.rows if r is not rows[0]]
         elif isinstance(maximum, dict):
-            for c in columns: maxima[c] = maximum.get(c)
+            for c in columns:
+                maxima[c] = maximum.get(c)
         else:
-            for c in columns: maxima[c] = float(maximum)
+            for c in columns: maxima[c] = maximum
+        for c in columns:
+            if maxima[c] is None:
+                Warn("%s: missing maximum for %s; item ignored" % (self.name, c))
+            else:
+                maxima[c] = NumberValue(maxima[c], "%s maximum for %s" % (self.name, c))
         items = [(c, maxima[c]) for c in columns if maxima[c]]
+        if not items:
+            raise RuntimeError("No positive-maximum score items in %s" % self.name)
         if len(items) < len(columns):
             print("   %s: %d column%s with no points ignored" % (
                 self.name, len(columns)-len(items),
@@ -393,30 +396,34 @@ class ScoreTable:
         if self.missedColumn not in self.fields:
             raise RuntimeError("No column '%s' in %s for the 'missed_column'"
                                " of %s" % (self.missedColumn, path, self.name))
-        try: self.missedMin = float(spec.get("missed_min", 1))
-        except (TypeError, ValueError): self.missedMin = 0.0
-        if not self.missedMin > 0:
+        self.missedMin = NumberValue(spec.get("missed_min", 1),
+                                     self.name + " missed_min")
+        if not self.missedMin > 0 or not self.missedMin.is_integer():
             raise RuntimeError("'missed_min' of %s must be a number above 0,"
                                " not %r" % (self.name, spec.get("missed_min")))
 
-    def Missed(self, student):
-        # The number of items that a student missed: None without
-        # "missed_column" or for a student who is not in the file.  An
-        # empty cell is 0.  Anything but a number stops the run, so that
-        # a typo cannot keep a student out of the list.
+    def Missed(self, student, required=False):
         if self.missedColumn is None: return None
         row = self.Lookup(student)
-        if row is None: return None
+        if row is None:
+            if required:
+                raise RuntimeError("%s: no missed-item record for student %s" %
+                                   (self.name, student["SID"]))
+            return None
         text = row.get(self.missedColumn) or ""
-        if text == "": return 0.0
-        try: value = float(text)
-        except ValueError: value = -1.0
-        if not value >= 0:
-            raise RuntimeError(
-                'The column "%s" of %s holds "%s" for %s %s: a number or an'
-                ' empty cell is expected' % (
-                    self.missedColumn, self.path, text,
-                    student["LASTNAME"], student["FIRSTNAME"]))
+        if text == "":
+            if required and self.spec["blank_missed"] == "error":
+                raise RuntimeError("%s: missing %s for student %s" %
+                                   (self.name, self.missedColumn, student["SID"]))
+            if self.spec["blank_missed"] == "zero": return 0.0
+            Warn("%s: blank %s for %s; missed count unknown" %
+                 (self.name, self.missedColumn, student["SID"]))
+            return None
+        value = NumberValue(text, "%s %s for student %s" %
+                            (self.name, self.missedColumn, student["SID"]))
+        if not value.is_integer():
+            raise RuntimeError("%s: missed count must be an integer for %s" %
+                               (self.name, student["SID"]))
         return value
 
     def BuildIndex(self, path):
@@ -437,8 +444,12 @@ class ScoreTable:
             if emailCol is not None: match.append("email")
             if not match:
                 raise RuntimeError("No id, name or email columns in %s" % path)
-        if isinstance(match, str): match = [match]
+        match = StringList(match, self.name + " match", scalar=True)
+        if not match:
+            raise RuntimeError("%s: match cannot be empty" % self.name)
         self.match = match
+        self.idIndex = {}
+        self.idCol = idCol
         self.index = {m: dict() for m in match}
         for m in match:
             if m == "sid" and idCol is None:
@@ -451,53 +462,80 @@ class ScoreTable:
                 raise RuntimeError("Unknown match mode '%s'" % m)
         self.unmatched = list()
         for row in self.rows:
-            keys = dict()
-            if "sid" in match: keys["sid"] = NormalizeId(row.get(idCol))
+            keys = {}
+            row["_sid"] = NormalizeId(row.get(idCol)) if idCol else ""
+            sid = row["_sid"]
+            if sid:
+                if sid in self.idIndex:
+                    raise RuntimeError("%s: duplicate score ID %s in %s" %
+                                       (self.name, sid, path))
+                self.idIndex[sid] = row
+            if "sid" in match: keys["sid"] = sid
             if "name" in match:
                 keys["name"] = NormalizeName(row.get(lastCol), row.get(firstCol))
             if "email" in match: keys["email"] = NameFromEmail(row.get(emailCol))
             row["_keys"] = keys
-            row["_used"] = False
+            row["_owner"] = None
             for m, k in keys.items():
-                if not k or k == ("", ""): continue
-                if k in self.index[m]:
-                    Warn("%s: duplicate entry for %s in %s, the first is used"
-                         % (self.name, k, os.path.basename(path)))
-                    continue
-                self.index[m][k] = row
+                if not k or (isinstance(k, tuple) and not all(k)): continue
+                self.index[m].setdefault(k, []).append(row)
+            if not any(k and (not isinstance(k, tuple) or all(k))
+                       for k in keys.values()):
+                raise RuntimeError("%s: score row %d has no usable student identifier" %
+                                   (self.name, row["_row_number"]))
 
     def Lookup(self, student, mark=True):
-        # The row of a student, None for a student who is not in the
-        # file.  The row is marked as matched to somebody on the roster
-        # unless "mark" is false, as for the file of another section.
-        for m in self.match:
-            keys = [student["SID"]] if m == "sid" \
-                else [student["NAME"]] + student.get("ALIASES", [])
-            for key in keys:
-                row = self.index[m].get(key)
-                if row is not None:
-                    if mark: row["_used"] = True
-                    return row
-        return None
+        # A supplied matching ID is authoritative even when the file is
+        # configured to match names. Never use a conflicting nonempty ID.
+        sid = student["SID"]
+        row = self.idIndex.get(sid)
+        if row is None:
+            candidates = {}
+            conflicts = {}
+            for m in self.match:
+                if m == "sid": continue
+                for key in [student["NAME"]] + student.get("ALIASES", []):
+                    for candidate in self.index[m].get(key, []):
+                        target = conflicts if candidate["_sid"] else candidates
+                        target[candidate["_row_number"]] = candidate
+            if len(candidates) > 1:
+                if not mark: return None
+                raise RuntimeError("%s: ambiguous score rows for student %s: %s" %
+                                   (self.name, sid, sorted(candidates)))
+            if candidates and conflicts:
+                if not mark: return None
+                raise RuntimeError("%s: ambiguous score rows (including conflicting ID) for student %s" %
+                                   (self.name, sid))
+            if candidates:
+                row = next(iter(candidates.values()))
+            elif conflicts:
+                if not mark: return None
+                # A same-name student with a different ID is never used.
+                # Stop instead of quietly assigning the requested student zero.
+                raise RuntimeError("%s: conflicting score ID(s) %s for student %s" %
+                                   (self.name, ", ".join(sorted({r["_sid"] for r in conflicts.values()})), sid))
+        if row is not None:
+            if row["_owner"] not in (None, sid):
+                if not mark: return None
+                raise RuntimeError("%s: score row %d would be used by students %s and %s" %
+                                   (self.name, row["_row_number"], row["_owner"], sid))
+            if mark:
+                row["_owner"] = sid
+        return row
 
     def UsedKeys(self):
-        # The keys of the rows that were matched to a roster student.
-        return {k for row in self.rows if row["_used"]
-                for k in row["_keys"].values() if k and k != ("", "")}
+        # Row identity includes the source file; a name is not unique.
+        return {(os.path.realpath(self.path), row["_row_number"])
+                for row in self.rows if row["_owner"] is not None}
 
     def Unused(self, usedKeys):
-        # Rows of the file that belong to nobody on the roster: none of
-        # their keys was matched, in this table or in another table
-        # reading the same file for another section.  Each is given as
-        # (last name, first name, id), with "" for what the file does
-        # not identify the students by.
-        out = list()
+        out = []
         for row in self.rows:
-            keys = row["_keys"]
-            if row["_used"] or any(k in usedKeys for k in keys.values()):
+            if (os.path.realpath(self.path), row["_row_number"]) in usedKeys:
                 continue
+            keys = row["_keys"]
             name = keys.get("name") or keys.get("email") or ("", "")
-            entry = (name[0].title(), name[1].title(), keys.get("sid") or "")
+            entry = (name[0].title(), name[1].title(), row["_sid"])
             if any(entry): out.append(entry)
         return out
 
@@ -506,7 +544,7 @@ class ScoreTable:
 # in percent after leaving out the items named in dropItems (glob
 # patterns) and dropping the lowest ones.  Returns the score (None if
 # the student is not in the file) and the list of items used, for the
-# detailed breakdown.
+# detailed breakdown, plus a reason when the score is undefined.
 #
 # "added" holds the items of the files of other sections that an
 # exception counts for this student too: (section, settings, row,
@@ -522,20 +560,30 @@ def ItemValue(name, cell, maximum, missingItem, notAssigned):
     # or an item that was not assigned to the student.
     v = ParseNumber(cell)
     if v is None:
-        if missingItem == "ignore" or (
-                notAssigned == "ignore" and NotAssigned(cell)):
+        if (NotAssigned(cell) and notAssigned == "ignore") or (
+                not NotAssigned(cell) and missingItem == "ignore"):
             return (name, None, maximum, None)
         v = 0.0
-    return (name, v, maximum, 100.0*v/maximum)
+    percent = 100.0*(v/maximum)
+    if not math.isfinite(percent):
+        raise RuntimeError("Nonfinite percent for item %s" % name)
+    return (name, v, maximum, percent)
 
 def CategoryScore(table, student, dropLowest, missingItem, dropItems=(),
                   notAssigned="ignore", added=(), missingStudent="zero"):
     row = table.Lookup(student)
     if row is None:
-        if not added: return None, list()
+        if not added:
+            if dropItems:
+                raise RuntimeError("%s: cannot drop named items for missing student %s" %
+                                   (table.name, student["SID"]))
+            return None, list(), "missing student"
         if missingStudent != "ignore": row = dict()
-    def Named(column):
-        return any(fnmatch.fnmatchcase(column, d) for d in dropItems)
+    matchedDrops = set()
+    def Named(name):
+        matched = {d for d in dropItems if fnmatch.fnmatchcase(name, d)}
+        matchedDrops.update(matched)
+        return bool(matched)
     values = list()
     for column, maximum in (table.items if row is not None else ()):
         if Named(column):
@@ -546,13 +594,17 @@ def CategoryScore(table, student, dropLowest, missingItem, dropItems=(),
     for section, spec, otherRow, items in added:
         for column, maximum in items:
             name = "%s (section %s)" % (column, section)
-            if Named(column):
+            if Named(name):
                 values.append((name, ParseNumber(otherRow.get(column)),
                                maximum, None))
             else:
                 values.append(ItemValue(name, otherRow.get(column), maximum,
                                         spec["missing_item"],
                                         spec["not_assigned"]))
+    unmatched = set(dropItems) - matchedDrops
+    if unmatched:
+        raise RuntimeError("%s: drop patterns %s match no item for student %s" %
+                           (table.name, sorted(unmatched), student["SID"]))
     scored = [v for v in values if v[3] is not None]
     scored.sort(key=lambda v: v[3])
     dropped = scored[:dropLowest] if dropLowest > 0 else list()
@@ -560,7 +612,7 @@ def CategoryScore(table, student, dropLowest, missingItem, dropItems=(),
     score = sum(v[3] for v in kept)/len(kept) if kept else 0.0
     detail = [(c, v, m, p, (c, v, m, p) in dropped or p is None and v is not None)
               for c, v, m, p in values]
-    return score, detail
+    return (score if kept else None), detail, (None if kept else "no remaining items")
 
 ###########################################################
 # A writer of Excel workbooks (.xlsx), for the "excel" output.  Only
@@ -753,15 +805,31 @@ config = LoadYaml(configFile)
 if not isinstance(config, dict) or "categories" not in config:
     raise RuntimeError("The configuration needs at least 'roster' and"
                        " 'categories'")
+CheckKeys(config, ("roster", "roster_columns", "section_column", "categories",
+                   "aliases", "exceptions", "not_assigned", "output", "plots",
+                   "plot_prefix", "plot_categories", "scatter", "brightspace",
+                   "brightspace_cap_total", "dropped_scores", "excel", "near_bound",
+                   "letter_grades", "allowed_extra_letters", "round_digits",
+                   "round_significant", "passing_requirements"), "configuration")
+if not isinstance(config["categories"], dict) or not config["categories"]:
+    raise RuntimeError("Configuration needs a nonempty categories mapping")
+CheckKeys(config.get("roster_columns", {}), ("id_column", "last_name_column",
+                                           "first_name_column"), "roster_columns")
 baseDir = os.path.dirname(os.path.abspath(configFile))
 def Path(p):
     return p if os.path.isabs(p) else os.path.join(baseDir, p)
 
 roster = Roster(Path(config["roster"]), config.get("roster_columns", {}))
-NOT_ASSIGNED = [str(v) for v in config.get("not_assigned", NOT_ASSIGNED)]
+NOT_ASSIGNED = StringList(config.get("not_assigned", NOT_ASSIGNED), "not_assigned")
+# Nonfinite and numeric markers must never hide invalid/real scores.
+for marker in NOT_ASSIGNED:
+    try: float(marker)
+    except ValueError: continue
+    raise RuntimeError("Numeric not_assigned marker is not allowed: %r" % marker)
 
 # Other names under which a student appears in some files.
 for a in config.get("aliases", None) or list():
+    CheckKeys(a, ("student", "name", "names"), "alias")
     names = a.get("names") or [a.get("name")]
     for name in names: roster.AddAlias(a.get("student", ""), name)
 
@@ -769,12 +837,59 @@ for a in config.get("aliases", None) or list():
 # have "sections": overrides of its settings for the students of a
 # section of the roster (another file, another number of drops, ...).
 sectionColumn = config.get("section_column", "Section")
+def NormalizeSection(value):
+    section = str(value).strip()
+    if re.fullmatch(r"[0-9]+(?:\.0+)?", section):
+        return str(int(section.split(".")[0]))
+    return section
+
+def Section(student):
+    return NormalizeSection(student["row"].get(sectionColumn, ""))
+
+def SectionNumber(section):
+    return "%02d" % int(section) if section.isdigit() else section
+
+categoryKeys = ("weight", "title", "extra_credit", "exam", "file",
+                "column", "columns", "max", "max_row", "drop_lowest", "match",
+                "header_row", "skip_after_header", "id_column", "last_name_column",
+                "first_name_column", "email_column", "exclude_columns", "missing_item",
+                "not_assigned", "missing_student", "sections", "missed_column",
+                "missed_min", "missed_letter", "no_items", "blank_missed", "allow_above_max")
+def ValidateSpec(spec, label):
+    for key in ("missing_item", "missing_student", "not_assigned"):
+        if spec[key] not in ("zero", "ignore"):
+            raise RuntimeError("%s: %s must be 'zero' or 'ignore'" % (label, key))
+    if spec["no_items"] not in ("error", "zero", "ignore"):
+        raise RuntimeError("%s: no_items must be 'error', 'zero' or 'ignore'" % label)
+    if spec["blank_missed"] not in ("error", "zero"):
+        raise RuntimeError("%s: blank_missed must be 'error' or 'zero'" % label)
+    for key in ("exam", "extra_credit", "allow_above_max"):
+        if type(spec[key]) is not bool:
+            raise RuntimeError("%s: %s must be true or false" % (label, key))
+    NonnegativeInteger(spec["drop_lowest"], label + " drop_lowest")
+    NonnegativeInteger(spec.get("skip_after_header", 0), label + " skip_after_header")
+    if "column" in spec and "columns" in spec or "max" in spec and "max_row" in spec:
+        raise RuntimeError("%s: use one of column/columns and max/max_row" % label)
+    if "column" in spec and not isinstance(spec["column"], str):
+        raise RuntimeError("%s: column must be a string" % label)
+    if "columns" in spec:
+        StringList(spec["columns"], label + " columns", scalar=True)
+
 categories = list()
 tables = dict()
+rosterSections = sorted({Section(student) for student in roster.student})
 for name, spec in config["categories"].items():
     if spec is None:
         raise RuntimeError("Category %s needs a 'file'" % name)
-    spec.setdefault("weight", 0)
+    if not isinstance(name, str) or not name.strip() or name.startswith("weight ") or "/" in name or "\\" in name:
+        raise RuntimeError("Invalid category name %r" % name)
+    CheckKeys(spec, categoryKeys, "category " + name)
+    if "weight" not in spec:
+        raise RuntimeError("Category %s needs an explicit weight" % name)
+    spec["weight"] = NumberValue(spec["weight"], name + " weight")
+    spec.setdefault("no_items", "error")
+    spec.setdefault("blank_missed", "error")
+    spec.setdefault("allow_above_max", False)
     spec.setdefault("title", name)
     spec.setdefault("extra_credit", False)
     spec.setdefault("exam", False)
@@ -787,7 +902,19 @@ for name, spec in config["categories"].items():
     spec.setdefault("not_assigned", "ignore")
     categories.append(name)
     specs = {None: spec}
-    for section, override in (spec.get("sections") or {}).items():
+    overrides = spec.get("sections") or {}
+    if not isinstance(overrides, dict):
+        raise RuntimeError("%s sections must be a mapping" % name)
+    if overrides and (sectionColumn not in roster.fields or "" in rosterSections):
+        raise RuntimeError("%s has section overrides but roster section values are missing" % name)
+    for section, override in overrides.items():
+        section = NormalizeSection(section)
+        if not section or section in specs:
+            raise RuntimeError("%s: empty or duplicate normalized section %r" % (name, section))
+        CheckKeys(override or {}, set(categoryKeys) - {"weight", "title", "extra_credit", "exam", "sections"},
+                  "%s section %s" % (name, section))
+        if section not in rosterSections:
+            Warn("%s: section override %s applies to no current roster students" % (name, section))
         merged = {k: v for k, v in spec.items() if k != "sections"}
         override = override or {}
         # A section that names its own columns or maxima replaces the
@@ -796,25 +923,20 @@ for name, spec in config["categories"].items():
             if any(k in override for k in group):
                 for k in group: merged.pop(k, None)
         merged.update(override)
-        specs[str(section).strip()] = merged
+        specs[section] = merged
     tables[name] = dict()
     for section, sp in specs.items():
         if "file" not in sp:
             raise RuntimeError("Category %s needs a 'file'" % name)
         label = name if section is None else "%s [%s]" % (name, section)
-        tables[name][section] = (sp, ScoreTable(label, Path(sp["file"]), sp))
+        ValidateSpec(sp, label)
+        tables[name][section] = (sp, ScoreTable(label, os.path.realpath(Path(sp["file"])), sp))
+        if section is not None:
+            print("   %s override: %d roster students" %
+                  (label, sum(Section(student) == section for student in roster.student)))
     if len(specs) > 1 and sectionColumn not in roster.fields:
         raise RuntimeError("Category %s has sections but the roster has no"
                            " '%s' column" % (name, sectionColumn))
-
-# The section of a roster student and the way its number is printed
-# ("01").
-def Section(student):
-    section = str(student["row"].get(sectionColumn, "")).strip()
-    if section.endswith(".0"): section = section[:-2]
-    return section
-def SectionNumber(section):
-    return "%02d" % int(section) if section.isdigit() else section
 
 def SpecFor(name, student):
     # The settings and the score table of a category for one student.
@@ -828,9 +950,9 @@ print("Weights: %s = %g%%, extra credit: %s = %g%%" % (
     sum(weights[c] for c in regular),
     ", ".join("%s %g" % (c, weights[c]) for c in bonus) or "none",
     sum(weights[c] for c in bonus)))
-if abs(sum(weights[c] for c in regular) - 100) > 0.01:
-    Warn("The regular weights add up to %g, not 100"
-         % sum(weights[c] for c in regular))
+if not math.isclose(math.fsum(weights[c] for c in regular), 100, rel_tol=0, abs_tol=1e-8):
+    raise RuntimeError("The regular weights add up to %g, not 100"
+                       % sum(weights[c] for c in regular))
 
 def ExamPoints(c):
     # The maximum, in points, of a category marked as an exam
@@ -870,6 +992,23 @@ if excel and not str(excel).lower().endswith(".xlsx"):
     raise RuntimeError("'excel' names the Excel file to write, which must"
                        " end with .xlsx: '%s' does not" % excel)
 
+# Validate actual matches before scoring, including name-only rows in
+# different section tables reading the same physical file.
+def ClaimRow(table, student):
+    row = table.Lookup(student)
+    if row is None: return
+    key = (os.path.realpath(table.path), row["_row_number"])
+    previous = rowOwners.get(key)
+    if previous is not None and previous != student["SID"]:
+        raise RuntimeError("%s row %d would be assigned to different students %s and %s" %
+                           (key[0], key[1], previous, student["SID"]))
+    rowOwners[key] = student["SID"]
+
+rowOwners = {}
+for student in roster.student:
+    for c in categories:
+        ClaimRow(SpecFor(c, student)[1], student)
+
 # The exceptions, keyed by student id.  addedItems holds the items of
 # the files of other sections that the exceptions count with "add", as
 # (student id, category, file, column).
@@ -885,6 +1024,22 @@ for e in config.get("exceptions", None) or list():
                        "drop_lowest", "drop", "add", "set", "letter"):
             raise RuntimeError("Unknown key '%s' in the exception for %s"
                                % (key, e["student"]))
+    for key in ("drop_lowest", "drop", "add", "set"):
+        if key in e and not isinstance(e[key], dict):
+            raise RuntimeError("Exception for %s: %s must be a mapping" % (e["student"], key))
+    if "exclude" in e:
+        StringList(e["exclude"], "exception exclude")
+    if "redistribute" in e:
+        if isinstance(e["redistribute"], list):
+            StringList(e["redistribute"], "exception redistribute")
+        elif not isinstance(e["redistribute"], dict):
+            raise RuntimeError("Exception redistribute must be a list or mapping")
+    for c, value in (e.get("drop_lowest") or {}).items():
+        NonnegativeInteger(value, "exception drop_lowest for %s" % c)
+    for c, value in (e.get("set") or {}).items():
+        NumberValue(value, "exception set for %s" % c)
+    for c, value in (e.get("redistribute") or {}).items() if isinstance(e.get("redistribute"), dict) else ():
+        NumberValue(value, "exception redistribute for %s" % c)
     add = e.get("add") or {}
     if not isinstance(add, dict) or not all(
             isinstance(wanted, dict) and wanted for wanted in add.values()):
@@ -899,14 +1054,16 @@ for e in config.get("exceptions", None) or list():
             raise RuntimeError("Unknown category '%s' in the exception for %s"
                                % (c, e["student"]))
     for c, items in (e.get("drop") or {}).items():
-        if isinstance(items, str): items = [items]
-        e["drop"][c] = [str(i) for i in items]
-        columns = [column for sp, t in tables[c].values()
-                   for column, maximum in t.items]
-        for item in e["drop"][c]:
-            if not any(fnmatch.fnmatchcase(column, item) for column in columns):
-                raise RuntimeError("No item '%s' in %s for the exception for %s"
-                                   % (item, c, e["student"]))
+        e["drop"][c] = StringList(items, "exception drop for %s" % c, scalar=True)
+    for previous in exceptions.get(student["SID"], []):
+        for key in ("set", "drop_lowest"):
+            for c, value in (e.get(key) or {}).items():
+                if c in (previous.get(key) or {}) and value != previous[key][c]:
+                    raise RuntimeError("Conflicting %s exceptions for %s (%s)" %
+                                       (key, e["student"], c))
+        for key in ("redistribute", "letter"):
+            if key in e and key in previous and e[key] != previous[key]:
+                raise RuntimeError("Conflicting %s exceptions for %s" % (key, e["student"]))
     # "add" counts items of the file of another section for a student
     # who moved from one section to another.  Every section named is
     # replaced by what the scoring needs: the number of the section,
@@ -916,17 +1073,17 @@ for e in config.get("exceptions", None) or list():
         ownTable = SpecFor(c, student)[1]
         sources = list()
         for section, items in wanted.items():
-            number = SectionNumber(str(section).strip())
+            number = SectionNumber(NormalizeSection(section))
             where = "The exception for %s adds %s items of section %s" % (
                 e["student"], c, number)
-            known = [s for s in rosterSections if SectionNumber(s) == number]
-            if not known:
-                raise RuntimeError("%s, but the roster has no student of"
-                                   " that section" % where)
-            spec, table = tables[c].get(known[0]) or tables[c][None]
+            sectionKey = NormalizeSection(section)
+            if sectionKey not in tables[c] and sectionKey not in rosterSections:
+                raise RuntimeError("%s, but that section is unknown" % where)
+            spec, table = tables[c].get(sectionKey) or tables[c][None]
             if table is ownTable:
                 raise RuntimeError("%s, which are those of the student's own"
                                    " section and count already" % where)
+            ClaimRow(table, student)
             row = table.Lookup(student)
             if row is None:
                 raise RuntimeError("%s, but the student is not in %s"
@@ -956,8 +1113,48 @@ for e in config.get("exceptions", None) or list():
     exceptions.setdefault(student["SID"], list()).append(e)
 
 # The letter grades: lower bound of the total for each letter.
-letterGrades = config.get("letter_grades") or dict()
+letterGrades = config.get("letter_grades") or {}
+if not isinstance(letterGrades, dict):
+    raise RuntimeError("letter_grades must be a mapping")
+for letter, bound in letterGrades.items():
+    if not isinstance(letter, str) or not letter.strip():
+        raise RuntimeError("Invalid letter grade %r" % letter)
+    NumberValue(bound, "letter_grades " + letter)
+if len(set(map(float, letterGrades.values()))) != len(letterGrades):
+    raise RuntimeError("Duplicate letter grade thresholds")
 letters = sorted(letterGrades.items(), key=lambda kv: -float(kv[1]))
+extraLetters = StringList(config.get("allowed_extra_letters", ["I"]), "allowed_extra_letters")
+for sid, entries in exceptions.items():
+    for e in entries:
+        if "letter" in e and e["letter"] not in list(letterGrades) + extraLetters:
+            raise RuntimeError("Unrecognized forced letter %r for %s" % (e["letter"], sid))
+
+# Independent passing requirements are evaluated using unrounded
+# component percentages and effective student weights. Extra credit is
+# optional per component and never increases the denominator.
+passing = config.get("passing_requirements") or {}
+if not isinstance(passing, dict):
+    raise RuntimeError("passing_requirements must be a mapping")
+componentCategories = set()
+for component, rule in passing.items():
+    CheckKeys(rule, ("categories", "minimum", "extra_credit", "letter"), "passing " + component)
+    cats = StringList(rule.get("categories"), component + " categories")
+    credits = StringList(rule.get("extra_credit", []), component + " extra_credit")
+    if not cats or any(c not in regular for c in cats) or any(c not in bonus for c in credits):
+        raise RuntimeError("Passing %s must name regular categories and optional bonus categories" % component)
+    if componentCategories.intersection(cats + credits):
+        raise RuntimeError("Passing requirements overlap: %s" % component)
+    componentCategories.update(cats + credits)
+    if sum(weights[c] for c in cats) <= 0:
+        raise RuntimeError("Passing %s has no positive regular weight" % component)
+    rule["minimum"] = NumberValue(rule.get("minimum"), component + " minimum", maximum=100)
+    rule["letter"] = rule.get("letter", "F")
+    if rule["letter"] not in letterGrades:
+        raise RuntimeError("Passing %s failure letter must be on the grading scale" % component)
+    rule["extra_credit"] = credits
+if passing and not set(regular).issubset(componentCategories):
+    raise RuntimeError("Passing requirements must cover all regular categories")
+
 # The total is rounded before its letter is looked up: to
 # "round_digits" decimals or to "round_significant" significant digits.
 # With neither it is not rounded.
@@ -973,6 +1170,8 @@ if roundSignificant is not None and (
     raise RuntimeError("'round_significant' is the number of significant"
                        " digits kept for the total, a whole number from 1,"
                        " not %r" % (roundSignificant,))
+if roundDigits is not None and type(roundDigits) is not int:
+    raise RuntimeError("round_digits must be an integer")
 rounding = roundDigits is not None or roundSignificant is not None
 for c in categories:
     for sp, table in tables[c].values():
@@ -989,9 +1188,17 @@ def RoundHalfUp(x, digits):
     digits = int(digits)
     if digits < 0:
         unit = 10.0**(-digits)
-        return math.floor(x/unit + 0.5)*unit
+        scaled = x/unit
+        half = math.floor(scaled) + 0.5
+        if math.isclose(scaled, half, rel_tol=0, abs_tol=4*math.ulp(scaled)):
+            scaled = half
+        return math.floor(scaled + 0.5)*unit
     scale = 10.0**digits
-    return math.floor(x*scale + 0.5)/scale
+    scaled = x*scale
+    half = math.floor(scaled) + 0.5
+    if math.isclose(scaled, half, rel_tol=0, abs_tol=4*math.ulp(scaled)):
+        scaled = half
+    return math.floor(scaled + 0.5)/scale
 
 def SignificantDecimals(x):
     # The decimals that "round_significant" keeps for x.  With two
@@ -1041,79 +1248,134 @@ for student in roster.student:
     dropItems = {c: list() for c in categories}
     added = {c: list() for c in categories}
     forcedLetter = None
-    missedLetter = None
-    excluded, redistribute = list(), None
+    excluded, redistribute = set(), None
+    manualScores = {}
+    componentScores = {}
+    failures = []
     for e in excl:
-        if e.get("note"): notes.append(e["note"])
+        if e.get("note"): notes.append(str(e["note"]))
         for c, n in (e.get("drop_lowest") or {}).items(): dropLowest[c] = int(n)
         for c, items in (e.get("drop") or {}).items(): dropItems[c] += items
         for c, sources in (e.get("add") or {}).items(): added[c] += sources
-        excluded += e.get("exclude") or []
-        if e.get("redistribute"): redistribute = e["redistribute"]
+        excluded.update(e.get("exclude") or [])
+        manualScores.update(e.get("set") or {})
+        if "redistribute" in e: redistribute = e["redistribute"]
         if e.get("letter"): forcedLetter = str(e["letter"])
+    explicitExcluded = set(excluded)
+    # A student having an exempt component cannot silently pass it.
+    if passing and forcedLetter is None:
+        for component, rule in passing.items():
+            if all(c in excluded for c in rule["categories"]):
+                raise RuntimeError("%s: entire required component %s excluded; explicit letter needed" %
+                                   (sid, component))
+    if excluded.intersection(manualScores):
+        raise RuntimeError("%s: cannot both set and exclude categories %s" %
+                           (sid, sorted(excluded.intersection(manualScores))))
     for c in categories:
         spec, table = SpecFor(c, student)
-        score, detail = CategoryScore(table, student, dropLowest[c],
+        score, detail, reason = CategoryScore(table, student, dropLowest[c],
                                       spec["missing_item"], dropItems[c],
                                       spec["not_assigned"], added[c],
                                       spec["missing_student"])
         if score is None:
-            if spec["missing_student"] == "ignore":
-                notes.append("not in %s" % c)
-                if c not in excluded: excluded.append(c)
+            if c in manualScores:
+                notes.append("%s: %s; score set by exception" % (c, reason))
+            elif c in excluded:
+                notes.append("%s: %s; explicitly excluded" % (c, reason))
+            else:
+                policy = spec["missing_student"] if reason == "missing student" else spec["no_items"]
+                if policy == "error":
+                    raise RuntimeError("%s: %s for %s; use an explicit set/exclude or no_items policy" %
+                                       (c, reason, sid))
+                notes.append("%s: %s (%s)" % (c, reason, policy))
+                if policy == "ignore": excluded.add(c)
             score = 0.0
-        scores[c] = score
+        scores[c] = float(manualScores[c]) if c in manualScores else score
+        if c in manualScores and scores[c] > 100 and not spec["allow_above_max"]:
+            Warn("%s: manually set %s score %g exceeds 100" % (sid, c, scores[c]))
         details[c] = detail
-        count = table.Missed(student)
+        # A forced letter is an explicit manual override (e.g. I).
+        # An absent missed-lab record cannot silently disable an active rule.
+        required = bool(table.missedLetter and c not in explicitExcluded and not forcedLetter)
+        count = table.Missed(student, required=required)
         if count is not None and count >= table.missedMin:
-            missed.append(((table.missedColumn, table.missedMin,
-                            table.missedLetter), count))
-            # "missed_letter": this many missed items give the letter,
-            # unless the category is excluded for the student.
-            if table.missedLetter and c not in excluded \
-                    and missedLetter is None:
-                missedLetter = (table.missedLetter, "%g %s: letter %s" % (
-                    count, table.missedColumn, table.missedLetter),
-                                missed[-1][0])
-    for e in excl:
-        for c, v in (e.get("set") or {}).items(): scores[c] = float(v)
+            key = (table.missedColumn, table.missedMin, table.missedLetter)
+            missed.append((key, count))
+            if table.missedLetter and c not in explicitExcluded:
+                failures.append((table.missedLetter, "%g %s: letter %s" %
+                                 (count, table.missedColumn, table.missedLetter), key))
     # The weights of this student: the weight of an excluded category
     # goes to the other categories, in proportion to their weights, or
     # to the categories listed in "redistribute"; or "redistribute" is
     # a mapping giving the new weights of some categories outright.
     w = dict(weights)
-    moved = sum(w[c] for c in excluded)
+    moved = math.fsum(w[c] for c in excluded if c in regular)
     for c in excluded: w[c] = 0.0
+    if redistribute is not None:
+        for c in redistribute:
+            if c in excluded or c not in regular:
+                raise RuntimeError("%s: cannot redistribute to excluded or extra-credit category %s" %
+                                   (sid, c))
     if isinstance(redistribute, dict):
         for c, v in redistribute.items():
-            if c in excluded or c not in regular:
-                raise RuntimeError("%s %s: cannot give a weight to %s, which is"
-                                   " excluded or extra credit"
-                                   % (student["LASTNAME"], student["FIRSTNAME"], c))
             w[c] = float(v)
-        expected = sum(weights[c] for c in regular)
-        if abs(sum(w[c] for c in regular) - expected) > 0.01:
-            raise RuntimeError("%s %s: the weights %s add up to %g, not %g" % (
-                student["LASTNAME"], student["FIRSTNAME"],
-                ", ".join("%s %g" % (c, w[c]) for c in regular if w[c] > 0),
-                sum(w[c] for c in regular), expected))
     elif moved > 0:
-        targets = redistribute or [c for c in regular if c not in excluded]
-        base = sum(w[c] for c in targets)
+        # Keep component calculations independent, and preserve the
+        # existing proportional redistribution unless targets are specified.
+        targets = redistribute if redistribute is not None else [c for c in regular if c not in excluded]
+        base = math.fsum(w[c] for c in targets)
         if base <= 0:
-            raise RuntimeError("Nothing left to carry the weight for %s %s"
-                               % (student["LASTNAME"], student["FIRSTNAME"]))
+            raise RuntimeError("Nothing left to carry the weight for %s" % sid)
         for c in targets: w[c] += moved*w[c]/base
-    total = sum(w[c]*scores[c]/100.0 for c in categories)
-    totalNoBonus = sum(w[c]*scores[c]/100.0 for c in regular)
-    # A letter forced by an exception goes before the letter of
-    # "missed_letter", which goes before the letter of the total.
+    elif isinstance(redistribute, list):
+        raise RuntimeError("%s: redistribution targets specified but no regular weight is excluded" % sid)
+    if (not math.isclose(math.fsum(w[c] for c in regular), 100, rel_tol=0, abs_tol=1e-8)
+            or any(not math.isfinite(v) or v < 0 for v in w.values())
+            or any(w[c] != 0 for c in excluded)
+            or any(w[c] != weights[c] for c in bonus if c not in excluded)):
+        raise RuntimeError("%s: invalid effective weights (regular weights must total 100%%): %r" %
+                           (sid, w))
+    total = math.fsum(w[c]*scores[c]/100.0 for c in categories)
+    totalNoBonus = math.fsum(w[c]*scores[c]/100.0 for c in regular)
+    if not all(math.isfinite(v) for v in [total, totalNoBonus] + list(scores.values())):
+        raise RuntimeError("%s: nonfinite score or total" % sid)
+    for component, rule in passing.items():
+        cats = rule["categories"]
+        denominator = math.fsum(w[c] for c in cats)
+        if denominator <= 0:
+            if forcedLetter is None:
+                raise RuntimeError("%s: no remaining weight for required component %s; explicit letter needed" %
+                                   (sid, component))
+            componentScores[component] = None
+            notes.append("%s: cannot assess (manual letter)" % component)
+            continue
+        value = math.fsum(w[c]*scores[c] for c in cats + rule["extra_credit"])/denominator
+        if not math.isfinite(value):
+            raise RuntimeError("%s: nonfinite component score for %s" % (sid, component))
+        componentScores[component] = value
+        if value < rule["minimum"] and not math.isclose(value, rule["minimum"], rel_tol=0, abs_tol=1e-9):
+            failures.append((rule["letter"], "%s %.6g%% < %g%%: letter %s" %
+                             (component, value, rule["minimum"], rule["letter"]), None))
+    # Manual letters win. Otherwise each mandatory rule caps the grade;
+    # neither a missed-lab rule nor a failed component can improve it.
+    manualLetter = forcedLetter
     letterRule = None
-    if forcedLetter is None and missedLetter is not None:
-        forcedLetter = missedLetter[0]
-        notes.append(missedLetter[1])
-        letterRule = missedLetter[2]
-    letter = forcedLetter or LetterGrade(total)
+    for failure, message, key in failures:
+        notes.append(message + (" (manual letter overrides)" if manualLetter else ""))
+    def ApplyFailures(letter):
+        if manualLetter is not None: return manualLetter
+        if not failures: return letter
+        strictest = min(failures, key=lambda x: float(letterGrades[x[0]]))[0]
+        return min((letter, strictest), key=lambda x: float(letterGrades[x]))
+    letter = ApplyFailures(LetterGrade(total))
+    letterPlain = ApplyFailures(LetterOf(total))
+    if manualLetter is None and failures:
+        failure, _, key = min(failures, key=lambda x: float(letterGrades[x[0]]))
+        if letter == failure:
+            forcedLetter = failure
+            letterRule = key
+    missedCaps = [float(letterGrades[failure]) for failure, _, key in failures
+                  if key is not None]
     # What the rounding changes: the rounded total, and the letter that
     # the student would have without the rounding.  A forced letter is
     # the same with and without it.
@@ -1121,9 +1383,12 @@ for student in roster.student:
                     "details": details, "total": total,
                     "totalNoBonus": totalNoBonus, "letter": letter,
                     "rounded": Rounded(total) if rounding else None,
-                    "letterPlain": forcedLetter or LetterOf(total),
+                    "letterPlain": letterPlain,
                     "notes": notes, "excluded": excluded, "missed": missed,
+                    "componentScores": componentScores, "failures": failures,
                     "forced": forcedLetter is not None,
+                    "manualLetter": manualLetter,
+                    "missedCap": min(missedCaps) if missedCaps else None,
                     "letterRule": letterRule, "dropLowest": dropLowest})
 
 # Every list of students in the printout is a table.  Its first row
@@ -1153,8 +1418,8 @@ for c in categories:
     missing = [r["student"] for r in results
                if SpecFor(c, r["student"])[1].Lookup(r["student"]) is None]
     if missing:
-        print("%s: %d roster student%s not in the file (scored 0 unless"
-              " missing_student is 'ignore'):" % (
+        print("%s: %d roster student%s not in the file (see individual"
+              " notes and exceptions):" % (
                   c, len(missing), "" if len(missing) == 1 else "s"))
         PrintTable(STUDENT_COLUMNS, [StudentCells(s) for s in missing],
                    indent="     ")
@@ -1218,8 +1483,7 @@ LIST_COLUMNS = STUDENT_COLUMNS + ["Total", "Letter"]
 def ListCells(r):
     return StudentCells(r["student"]) + ["%.2f" % r["total"], r["letter"]]
 
-# The students with a score of zero in a category that counts for them
-# and no exception: a missed exam, a lab never done, ...  They are to
+# The students with a score of zero in a category that counts for them: a missed exam, a lab never done, ...  They are to
 # be looked at before the grades are final.  Extra credit is left out:
 # a zero there is nothing to look at.  When some categories are marked
 # as exams ("exam: true") there are three lists, with every student in
@@ -1227,16 +1491,16 @@ def ListCells(r):
 # assignments) only, in both.
 zeros = list()
 for r in results:
-    if r["student"]["SID"] in exceptions: continue
     which = [c for c in regular
-             if r["scores"][c] == 0 and c not in r["excluded"]]
+             if r["scores"][c] == 0 and r["weights"][c] > 0]
     if which: zeros.append((which, r))
 zeros.sort(key=lambda x: -x[1]["total"])
 def ZeroList(where, rows):
-    print("STUDENTS WITH A SCORE OF ZERO %sAND NO EXCEPTION: %d"
+    print("STUDENTS WITH A SCORE OF ZERO %s: %d"
           % (where, len(rows)))
-    PrintTable(LIST_COLUMNS + ["Zero In"],
-               [ListCells(r) + [", ".join(which)] for which, r in rows],
+    PrintTable(LIST_COLUMNS + ["Zero In", "Exception"],
+               [ListCells(r) + [", ".join(which),
+                "yes" if r["student"]["SID"] in exceptions else "no"] for which, r in rows],
                right=[4])
 if any(c in exams for c in regular) and any(c not in exams for c in regular):
     inExam = [any(c in exams for c in which) for which, r in zeros]
@@ -1273,7 +1537,8 @@ for (column, minimum, letter), rows in missedLists.items():
     if letter:
         title += ", GIVEN THE LETTER %s: %d" % (letter, sum(
             1 for count, r in rows
-            if r["letterRule"] == (column, minimum, letter)))
+            if r["manualLetter"] is None and r["letter"] == letter
+            and any(key == (column, minimum, letter) for _, _, key in r["failures"])))
     print(title)
     PrintTable(LIST_COLUMNS + [column]
                + (["Letter By Total"] if letter else list()) + ["Exception"],
@@ -1282,6 +1547,19 @@ for (column, minimum, letter), rows in missedLists.items():
                 + ["yes" if r["student"]["SID"] in exceptions else "no"]
                 for count, r in sorted(rows, key=lambda x: -x[1]["total"])],
                right=[4, 6])
+
+# Report every student who fails an independent passing requirement.
+for component, rule in passing.items():
+    rows = [r for r in results if r["componentScores"].get(component) is None
+            or (r["componentScores"][component] < rule["minimum"]
+                and not math.isclose(r["componentScores"][component], rule["minimum"],
+                                     rel_tol=0, abs_tol=1e-9))]
+    print("STUDENTS NOT PASSING %s (minimum %g%%): %d" %
+          (component.upper(), rule["minimum"], len(rows)))
+    PrintTable(LIST_COLUMNS + ["Component Score", "Notes"],
+               [ListCells(r) + ["NA" if r["componentScores"][component] is None
+                                else "%.6g" % r["componentScores"][component],
+                                "; ".join(r["notes"])] for r in rows], right=[4, 6])
 
 # The students with a letter that is not on the scale of
 # "letter_grades", such as the I of an incomplete.  Only an exception
@@ -1385,11 +1663,15 @@ if letters and nearBound > 0:
 def Cents(value):
     # A total as it is written, with two decimals.
     return float("%.2f" % value)
+capBrightspace = config.get("brightspace_cap_total", False)
+if type(capBrightspace) is not bool:
+    raise RuntimeError("brightspace_cap_total must be true or false")
 if brightspace:
-    totalMax = sum(weights[c] for c in regular)
-    capped = [r for r in results if Cents(r["total"]) > totalMax]
-    print("STUDENTS WITH A TOTAL ABOVE %g, WRITTEN AS %g FOR BRIGHTSPACE: %d"
-          % (totalMax, totalMax, len(capped)))
+    totalMax = 100
+    capped = [r for r in results if
+              (r["rounded"] if rounding else Cents(r["total"])) > totalMax]
+    print("STUDENTS WITH A TOTAL ABOVE %g (%s FOR BRIGHTSPACE): %d"
+          % (totalMax, "CAPPED AT 100" if capBrightspace else "WRITTEN UNCAPPED", len(capped)))
     capped.sort(key=lambda r: -r["total"])
     PrintTable(LIST_COLUMNS, [ListCells(r) for r in capped], right=[4])
 
@@ -1413,6 +1695,8 @@ for who in options.students:
                                   % (column, v, m))
             else: print("      %-40s %7.2f / %-5g = %6.2f%%%s" % (
                 column, v, m, p, "  dropped" if dropped else ""))
+    for component, value in r["componentScores"].items():
+        print("   %s: %s" % (component, "not assessed" if value is None else "%.6g%%" % value))
     print("   total %.2f (without extra credit %.2f)  letter %s"
           % (r["total"], r["totalNoBonus"], r["letter"]))
     if rounding:
@@ -1420,6 +1704,49 @@ for who in options.students:
             RoundedText(r["rounded"]),
             "  letter without rounding %s" % r["letterPlain"]
             if letters else ""))
+
+# Validate output destinations before any writes, even during dry runs.
+outputFields = list(roster.fields) + categories + ["weight " + c for c in categories]
+outputFields += ["Total", "Total w/o extra credit", "Letter", "Notes"]
+if rounding:
+    outputFields += ["Rounded Total"] + (["Letter Without Rounding"] if letters else [])
+outputFields += ["Component " + component for component in passing]
+if len(set(outputFields)) != len(outputFields):
+    raise RuntimeError("Result column names would collide with roster columns or categories")
+inputs = {os.path.realpath(configFile), os.path.realpath(Path(config["roster"]))}
+inputs.update(table.path for c in categories for _, table in tables[c].values())
+destinations = {}
+def ReserveOutput(path, name):
+    real = os.path.realpath(path)
+    if real in inputs:
+        raise RuntimeError("%s output would overwrite input %s" % (name, real))
+    if real in destinations:
+        raise RuntimeError("%s output collides with %s: %s" % (name, destinations[real], real))
+    destinations[real] = name
+for key in ("output", "brightspace", "excel"):
+    if config.get(key): ReserveOutput(Path(config[key]), key)
+if config.get("dropped_scores"):
+    root, extension = os.path.splitext(Path(config["dropped_scores"]))
+    for c in categories:
+        ReserveOutput("%s-%s%s" % (root, c, extension or ".csv"), "dropped " + c)
+for pair in config.get("scatter") or []:
+    if not isinstance(pair, list) or len(pair) != 2 or any(c not in categories for c in pair):
+        raise RuntimeError("scatter needs pairs of categories, not %r" % (pair,))
+if config.get("plots"):
+    folder = Path(config["plots"])
+    prefix = str(config.get("plot_prefix", ""))
+    def ReservePlot(name):
+        ReserveOutput(os.path.join(folder, prefix + name), "plot " + name)
+    ReservePlot("total.png")
+    ReservePlot("total-cumulative.png")
+    if letters: ReservePlot("lettergrades-counts.png")
+    if config.get("plot_categories", True):
+        for c in categories:
+            ReservePlot(c + ".png")
+            if any(len(table.items) > 1 for _, table in tables[c].values()):
+                ReservePlot(c + "-items.png")
+    for pair in config.get("scatter") or []:
+        ReservePlot("scatter-%s-%s.png" % tuple(pair))
 
 if options.dryRun:
     print("Dry run: no files written")
@@ -1439,6 +1766,7 @@ if output:
     if rounding:
         fields += (["Letter Without Rounding"] if letters else list()) \
             + ["Rounded Total"]
+    fields += ["Component " + component for component in passing]
     fields += ["Letter", "Notes"]
     with open(Path(output), "w", newline="") as f:
         writer = csv.DictWriter(f, fields, extrasaction="ignore")
@@ -1453,6 +1781,8 @@ if output:
             if rounding:
                 row["Letter Without Rounding"] = r["letterPlain"]
                 row["Rounded Total"] = RoundedText(r["rounded"])
+            for component, value in r["componentScores"].items():
+                row["Component " + component] = "" if value is None else "%.6f" % value
             row["Letter"] = r["letter"]
             row["Notes"] = "; ".join(r["notes"])
             writer.writerow(row)
@@ -1468,8 +1798,8 @@ if output:
 # category that is excluded for the student is left empty, so that the
 # import leaves that grade alone.  The minus of a letter is written as
 # a hyphen ("A-"), to keep what is imported in plain characters.  A
-# total above the maximum of its item is written as that maximum, for
-# the students listed in the printout.  When the total is rounded this
+# total above the maximum of its item is preserved unless the optional
+# brightspace_cap_total setting requests a cap; these students are listed.  When the total is rounded this
 # file has the rounded total, which is the one of the letter.
 if brightspace:
     def Number(value):
@@ -1497,7 +1827,7 @@ if brightspace:
             row = [s["LASTNAME"], s["FIRSTNAME"], s["SID"]]
             row += [Grade(r, c) for c in categories]
             written = r["rounded"] if rounding else Cents(r["total"])
-            row += [Number(min(written, totalMax)),
+            row += [Number(min(written, totalMax) if capBrightspace else written),
                     r["letter"].replace("\u2212", "-"), "#"]
             writer.writerow(row)
     print("Brightspace file written to", Path(brightspace))
@@ -1653,13 +1983,12 @@ def ExcelSheets():
                 # percent: no item of the file counts for somebody who
                 # is not in it.
                 if name not in counted: continue
-                if any(fnmatch.fnmatchcase(column, d) for d in leftOut):
+                if any(fnmatch.fnmatchcase(name, d) for d in leftOut):
                     sheet.Set(row, PERCENT + j, "left out", "muted")
                     continue
                 # A cell without a number is ignored, or counts as 0.
                 cell = CellName(row, RAW + j)
-                otherwise = '""' if counted[name][0] is None \
-                    or missing == "ignore" else "0"
+                otherwise = '""' if counted[name][0] is None else "0"
                 sheet.Set(row, PERCENT + j, Formula(
                     "IF(ISNUMBER(%s),%s/%s*100,%s)" % (
                         cell, cell, CellName(1, RAW + j, "r"), otherwise)),
@@ -1743,9 +2072,9 @@ def ExcelSheets():
             titles += ["Rounded Total", "Rounded Total By Grader",
                        "Rounded Difference"]
         if letters:
-            BY_TOTAL, FORCED, LETTER, GRADER, SAME = range(
-                len(titles), len(titles) + 5)
-            titles += ["Letter By Total", "Forced Letter",
+            BY_TOTAL, FORCED, MISSED_CAP, LETTER, GRADER, SAME = range(
+                len(titles), len(titles) + 6)
+            titles += ["Letter By Total", "Manual Letter", "Missed Rule Cap",
                        "Letter By Formula", "Letter By Grader", "Same Letter"]
             # The scale: the bounds and their letters, lowest first.
             where = SheetReference(scale.name)
@@ -1767,6 +2096,23 @@ def ExcelSheets():
             # of this script, which is next to it.
             return Formula('IF(EXACT(%s,%s),"yes","NO")' % (
                 CellName(row, column), CellName(row, column + 1)))
+        COMPONENT = len(titles)
+        for component in passing:
+            titles += [component + " % by formula", component + " % by grader",
+                       component + " minimum"]
+        def WithRequirements(cell, row):
+            # Missed counts are evaluated in Python from the original
+            # lab export; independent component checks are live formulas.
+            missed = CellName(row, MISSED_CAP)
+            terms = [cell, "IF(ISNUMBER(%s),%s,%s)" % (missed, missed, cell)]
+            for j, (component, rule) in enumerate(passing.items()):
+                score = CellName(row, COMPONENT + 3*j)
+                minimum = CellName(row, COMPONENT + 3*j + 2)
+                terms.append("IF(AND(ISNUMBER(%s),%s<%s-0.000000001),%s,%s)" %
+                             (score, score, minimum, float(letterGrades[rule["letter"]]), cell))
+            lookup = OnScale("MIN(%s)" % ",".join(terms))
+            manual = CellName(row, FORCED)
+            return "IF(%s<>\"\",%s,%s)" % (manual, manual, lookup)
         NOTES = len(titles)
         titles.append("Notes")
         for column, title in enumerate(titles):
@@ -1795,9 +2141,7 @@ def ExcelSheets():
             if PLAIN is not None:
                 # The letter without the rounding: the forced letter,
                 # or the one of the total as it is.
-                sheet.Set(row, PLAIN, Formula('IF(%s<>"",%s,%s)' % (
-                    CellName(row, FORCED), CellName(row, FORCED),
-                    OnScale(basis))))
+                sheet.Set(row, PLAIN, Formula(WithRequirements(basis, row)))
                 sheet.Set(row, PLAIN + 1, str(r["letterPlain"]))
                 sheet.Set(row, PLAIN + 2, Same(row, PLAIN))
             if ROUNDED is not None:
@@ -1818,12 +2162,24 @@ def ExcelSheets():
                 basis = CellName(row, ROUNDED)
             if letters:
                 sheet.Set(row, BY_TOTAL, Formula(OnScale(basis)))
-                if r["forced"]: sheet.Set(row, FORCED, str(r["letter"]))
-                sheet.Set(row, LETTER, Formula('IF(%s<>"",%s,%s)' % (
-                    CellName(row, FORCED), CellName(row, FORCED),
-                    CellName(row, BY_TOTAL))))
+                if r["manualLetter"] is not None:
+                    sheet.Set(row, FORCED, r["manualLetter"])
+                if r["missedCap"] is not None:
+                    sheet.Set(row, MISSED_CAP, r["missedCap"], "fixed")
+                sheet.Set(row, LETTER, Formula(WithRequirements(basis, row)))
                 sheet.Set(row, GRADER, str(r["letter"]))
                 sheet.Set(row, SAME, Same(row, LETTER))
+            for j, (component, rule) in enumerate(passing.items()):
+                col = COMPONENT + 3*j
+                ids = [categories.index(c) for c in rule["categories"]]
+                earned = ids + [categories.index(c) for c in rule["extra_credit"]]
+                denom = "+".join(CellName(row, WEIGHT + i) for i in ids)
+                numerator = "+".join("%s*%s" % (CellName(row, SCORE + i),
+                                               CellName(row, WEIGHT + i)) for i in earned)
+                sheet.Set(row, col, Formula('IF((%s)>0,(%s)/(%s),"")' %
+                                            (denom, numerator, denom)), "fixed")
+                sheet.Set(row, col + 1, r["componentScores"][component], "fixed")
+                sheet.Set(row, col + 2, rule["minimum"], "fixed")
             sheet.Set(row, NOTES, "; ".join(r["notes"]))
         sheet.Set(0, SCORE, "Scores in percent, from the sheets of the"
                             " categories", "muted")
