@@ -1,0 +1,332 @@
+# Example configuration for course-grader.py.
+#
+# File names are relative to the folder holding this file.  Copy it
+# next to the score files of the course and edit it.
+
+# The roster exported from Brightspace (OrgDefinedId, Username, Last
+# Name, First Name, Section) or Blackboard (Student ID, ...).  Every
+# student on it gets a grade.  Its first row names its columns.  The
+# ids and the names of the students are read from the columns called
+#   id           OrgDefinedId, Student ID, STUDENT ID, SID, Student Id,
+#                StudentID or ID
+#   last name    Last Name, LAST NAME, LASTNAME or Last
+#   first name   First Name, FIRST NAME, FIRSTNAME or First
+# "roster_columns" names these columns for a roster that calls them
+# otherwise, with any of "id_column", "last_name_column" and
+# "first_name_column":
+#   roster_columns:
+#     id_column: "Student Number"
+#     last_name_column: Surname
+#     first_name_column: "Given Name"
+# A column named there that the roster does not have stops the run
+# with an error.  The section is not set there: it is read from the
+# column "Section", or from the one that "section_column" names.
+roster: phy122-2026_roster.csv
+
+# The output.  "output" holds the roster columns, the score of every
+# category in percent, the weights used for the student, the totals,
+# the letter and the notes; when the total is rounded, also the
+# rounded total and the letter without the rounding (see
+# "letter_grades" below).  "plots" is a folder for the figures:
+#   total.png, <category>.png   histograms, a panel for all the
+#                               students and one per section
+#                               ("plot_categories: false" writes only
+#                               the totals); one bar per point for an
+#                               exam, bins of 5% for the others
+#   total-cumulative.png        fraction of the students below each
+#                               total, with the letter bounds
+#   lettergrades-counts.png     number of students with every letter
+#                               (A, A−, B+, ...), a panel for all the
+#                               students and one per section
+#   <category>-items.png        mean score of every item (homework,
+#                               clicker question, ...)
+#   scatter-<x>-<y>.png         one category against another, a point
+#                               per student, for the pairs in "scatter"
+# "plot_prefix" is put in front of every figure's name.  Either file
+# can be left out.
+output: phy122-2026-grades.csv
+plots: phy122-2026-plots
+plot_prefix: phy122-2026_
+scatter: [[homework, final], [clickers, final], [midterm1, final]]
+
+# "brightspace" is one more file with the same grades, in the layout
+# that the gradebook of Brightspace imports (the one of its exports):
+#   Last Name, First Name, OrgDefinedId, a column per grade item,
+#   End-of-Line Indicator with "#" on every row
+# The grade items are the categories under their "title", then "Total"
+# and "Letter".  Their columns are named
+#   Midterm 1 Points Grade <Numeric MaxPoints:12>   an exam, in points
+#   Homework Points Grade <Numeric MaxPoints:100>   the others, in percent
+#   Total Points Grade <Numeric MaxPoints:100>
+#   Letter Text Grade                               A, A-, B+, ...
+# The cell of a category excluded for a student is empty.  "Total" is
+# the rounded total when the total is rounded.  A total above 100
+# (extra credit) is written as 100 in this file only, and the
+# printout lists the students concerned.  An item with the same
+# name in Brightspace receives the grades, and the import can create
+# the others.  Leave the line out for no such file.
+brightspace: phy122-2026-grades-brightspace.csv
+
+# "dropped_scores" names the files with the scores that were dropped
+# as the lowest of a category ("drop_lowest"), to be checked against
+# the file of its scores.  Every category with dropped scores has its
+# own file, with the name of the category before the extension:
+#   phy122-2026-dropped-scores-homework.csv
+#   phy122-2026-dropped-scores-clickers.csv
+# One row per dropped score:
+#   Last Name, First Name, ID, Section, Dropped Item (as the file of
+#   the scores names it), Score, Out Of (the maximum of the item)
+# Of equal scores the first one of the file is dropped; a score that
+# the file leaves empty counts as 0.  Leave the line out for no such
+# files.
+dropped_scores: phy122-2026-dropped-scores.csv
+
+# "excel" names an Excel file (.xlsx) with the same grades as
+# formulas, to follow and check the calculation in a spreadsheet,
+# which computes every number itself from the scores:
+#   Total            a row per student: the score of every category,
+#                    the weights, the total as the sum of their
+#                    products, and the letter of the rounded total
+#                    on the scale; when the total is rounded, also
+#                    the letter of the total as it is.  A weight that
+#                    is not the one of the configuration is yellow
+#   <category>       a row per student: the scores as the file has
+#                    them, each as a percent of its maximum, and
+#                    their mean without the lowest ones, which are
+#                    orange.  Sections scored on different items have
+#                    a sheet each, as "clickers 01"
+#   Scale            the lower bound of every letter
+# Next to every total, letter and score of a category is the one of
+# this script, and how the two compare.  A score changed in the
+# workbook changes the total and the letter of the formulas.  Leave
+# the line out for no such file.
+excel: phy122-2026-grades.xlsx
+
+# The printout ends with the students that a bump of this many points
+# would move to a higher letter (0 to leave it out).  When the total is
+# rounded the bump counts with the rounding, and the list gives the
+# rounded total too.
+near_bound: 0.5
+
+# Lower bound of the total for every letter.  The total is rounded
+# before the letter is looked up, a half going up, in one of two ways:
+#   round_digits       to this many decimals: with 0, 89.5 becomes 90
+#   round_significant  to this many significant digits: with 2, 89.5
+#                      becomes 90, 9.47 becomes 9.5 and 104.6 becomes
+#                      100
+# Give one of the two, or none for no rounding.  When the total is
+# rounded both results are kept.  The results file has "Total", which
+# is not rounded, with "Letter Without Rounding", the letter that it
+# would give, and "Rounded Total" with "Letter", the letter of the
+# student.  The Excel file has the same, by formula and as this script
+# has them.  The file for Brightspace has the rounded total.  The
+# printout lists the students whose letter the rounding changes.
+letter_grades: {A: 90, "A−": 82.5, B+: 75, B: 70, "B−": 65, C+: 60, C: 55, "C−": 50, D: 45, F: 0}
+round_digits: 0
+# round_significant: 2             # in place of round_digits
+
+# The categories.  For each one:
+#   weight        in percent of the total; the regular weights should
+#                 add up to 100
+#   extra_credit  true for a bonus category: its weight is added on top
+#                 of the 100% and never receives a redistributed weight
+#   exam          true for an exam.  Its histogram has one bar per
+#                 point, and the printout lists the students with a
+#                 zero in an exam apart from those with a zero in the
+#                 other categories (the assignments)
+#   file          the CSV with the scores; the header row is found
+#                 automatically, so the lines Pearson or the scanning
+#                 centre write above it need not be removed.  That
+#                 row must give every column its own name: a file
+#                 that repeats one (an export with "Score" above
+#                 every score and the names of the assignments on
+#                 another row) stops the run with an error, until
+#                 the names are put on the header row by hand
+#   column        the one column with the score, or
+#   columns       a glob pattern (or a list of patterns) matching the
+#                 columns with one score per item (homework, lecture, ...)
+#   max           the maximum of each column (default 100); a number, a
+#                 mapping {column: max}, or use
+#   max_row       the label of a row of the file holding the maxima
+#                 (Pearson's "Assigned Points:" row); a column with no
+#                 points is ignored
+#   drop_lowest   how many of the lowest item scores to drop; the files
+#                 named by "dropped_scores" list them
+#   match         how the file names the students: sid, name, email, or
+#                 a list tried in that order (default: every way the
+#                 file supports, id first)
+#   header_row    the number of the header row, the first row of the
+#                 file being 1 as in a spreadsheet, when it is not
+#                 found automatically.  The header row is taken to be
+#                 the first row with a cell that is a name of an id
+#                 or last name column listed for the roster above, or
+#                 Email, EMAIL, E-mail or Email Address.  "header_row"
+#                 is needed for a file with no such cell, which stops
+#                 the run with "No header row found", and for a file
+#                 with such a cell on a row above its header.  Set
+#                 for the category, it also holds for a section that
+#                 reads another file, unless the section gives its own
+#   skip_after_header  rows to skip right after the header (e.g. the row
+#                 of maximum points in a Vevox export)
+#   id_column, last_name_column, first_name_column, email_column
+#                 the columns identifying the students, when the file
+#                 names them unusually ("Student ID #", "Last name").
+#                 A file where none of the id, last name and email
+#                 columns has a known name also needs "header_row"
+#   exclude_columns  pattern(s) of columns to leave out of "columns"
+#   missing_item  "zero" (default) or "ignore" for an item left blank
+#   not_assigned  "ignore" (default) or "zero" for Pearson's "--", an
+#                 item that was not assigned to the student.  At the
+#                 top level, outside the categories, "not_assigned"
+#                 is another setting: the list of the texts that mark
+#                 such an item, in place of "--", as
+#                 not_assigned: ["--", "EX"]
+#   sections      {section: {...}} settings that replace the above for
+#                 the students of a section of the roster (its "Section"
+#                 column, or "section_column" at the top level): another
+#                 file, other columns, another number of drops, ...  A
+#                 section that is not listed keeps the settings above.
+#                 A student is read from the file of their own section
+#                 only; the printout lists the students with scores in
+#                 the file of another section, which do not count
+#   missing_student  "zero" (default) or "ignore" for a student who is
+#                 not in the file at all; "ignore" excludes the category
+#                 for that student and moves its weight to the others
+#   missed_column a column of the file with the number of items that the
+#                 student missed (the labs not done), and
+#   missed_min    how many it takes to be listed (default 1): the
+#                 printout lists the students who missed that many or
+#                 more, with their total and letter.  An empty cell is
+#                 no missed item; a cell that is not a number stops the
+#                 run with an error
+#   missed_letter the letter grade of the students who missed that many
+#                 or more, whatever their total, e.g. F when missing 3
+#                 labs fails the course.  It must be a letter of
+#                 "letter_grades".  An exception with "letter" goes
+#                 first, and the rule does not apply to a student for
+#                 whom the category is excluded
+#   title         a longer name, for the figures; it is also the name
+#                 of the grade item in the file for Brightspace
+categories:
+  midterm1:
+    title: Midterm 1
+    exam: true
+    weight: 16
+    file: midterm1-results.csv       # from exam-grader.py
+    column: Score
+    max: 12
+  midterm2:
+    title: Midterm 2
+    exam: true
+    weight: 16
+    file: midterm2-results.csv      # from exam-grader.py
+    column: Score
+    max: 12
+  final:
+    title: Final
+    exam: true
+    weight: 20
+    file: final-results.csv        # from exam-grader.py
+    column: Score
+    max: 23
+  lab:
+    title: Lab
+    weight: 25
+    file: lab-scores.csv           # from lab instructor
+    column: Lab
+    missed_column: "Missed Labs"   # the number of labs the student missed
+    missed_min: 3                  # the printout lists who missed 3 or more
+    # missed_letter: F             # ... and they get an F in the course
+  homework:
+    title: Homework
+    weight: 12
+    file: HW.csv                     # the Pearson gradebook export
+    match: name
+    columns: "Lecture * Homework"
+    max_row: "Assigned Points:"
+    drop_lowest: 1                   # section 69 (not listed below): drop one
+    sections:
+      1: {drop_lowest: 2}            # section 01: drop two
+  clickers:
+    title: Clickers
+    weight: 8
+    file: clickers-brightspace.csv   # section 69 (not listed below): the
+    columns: "Lecture *"             #   Brightspace export, one column
+    max: 1                           #   per lecture, no drop
+    sections:
+      1:                             # section 01: Vevox instead
+        file: graded_clickers.csv    # one column per question, 0/50/100
+        match: [name, email]
+        skip_after_header: 1
+        columns: "Q*"
+        exclude_columns: [Q1, Q2, Q3, Q4]
+        max: 100
+        drop_lowest: 8
+  prelecture:
+    title: Prelecture
+    weight: 5
+    extra_credit: true
+    file: Prelecture.csv
+    match: name
+    columns: "Lecture * Prelecture"  
+    max_row: "Assigned Points:"
+
+# Students who appear under another name in some files (Pearson often
+# has a different first name).  A student is given by id or as
+# "Last, First" as on the roster; the alias as "Last, First" as in the
+# file.  "names" gives several aliases of a student at once:
+#   - student: 100000002
+#     names: ["Smith, Johnny", "Smith, Jon"]
+aliases:
+  - {student: "Doe Martinez, Jane", name: "Doe, Jane"}
+  - {student: 100000002, name: "Smith, Johnny"}
+
+# Exceptions for single students.  Each may have:
+#   note          copied to the output
+#   exclude       categories not counted; their weight goes to the
+#                 other regular categories in proportion to their
+#                 weights, unless "redistribute" says otherwise
+#   redistribute  either the new weights of some categories, as
+#                 {midterm1: 24, homework: 20}: with the others they
+#                 must still add up to the course's 100; or a list of
+#                 categories that share the excluded weight in
+#                 proportion to their weights, as [midterm1, homework]
+#   drop_lowest   {category: n} drops n lowest items instead of the
+#                 category's default
+#   drop          {category: [items]} leaves out the named items (column
+#                 names, "*" and "?" allowed), e.g. clicker questions of
+#                 a missed lecture or one homework
+#   add           {category: {section: [items]}} also counts the named
+#                 items of the file of another section, for a student
+#                 who moved from one section to another, e.g.
+#                 {clickers: {2: ["Lecture 1", "Lecture 2"]}}.  They
+#                 are averaged with the items of the student's own
+#                 section, and the lowest ones are dropped among all of
+#                 them.  Use "drop" for the items of the own section
+#                 from before the move, which count as 0 otherwise
+#   set           {category: score} sets a score (in percent) by hand
+#   letter        forces the letter grade (I, F, ...).  The printout
+#                 lists the students with a letter that is not in
+#                 "letter_grades", such as I, with their notes
+# The printout lists the students who have a score of zero in a
+# category other than extra credit and no exception here.
+exceptions:
+  - student: "Doe Martinez, Jane"
+    note: "Missed midterm 2 (excused); weight moved to midterm 1 and homework"
+    exclude: [midterm2]
+    redistribute: {midterm1: 24, homework: 20}
+  - student: 100000003
+    note: "Missed midterm 1; weight spread over the other categories"
+    exclude: [midterm1]
+  - student: "Smith, John"
+    note: "Two homeworks dropped (documented absence)"
+    drop_lowest: {homework: 2}
+  - student: 100000004
+    note: "Clicker not working on lecture 7, homework 5 excused"
+    drop: {clickers: [Q17, Q18, Q19], homework: ["Lecture 05 Homework"]}
+  - student: "Roe, Richard"
+    note: "Lab score corrected by the lab instructor"
+    set: {lab: 65}
+  - student: 100000005
+    note: "Incomplete"
+    letter: I

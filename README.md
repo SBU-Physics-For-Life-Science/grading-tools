@@ -2,7 +2,7 @@
 
 Scripts to grade the exams produced by
 [exam-writer](https://github.com/SBU-Physics-For-Life-Science/exam-writer)
-and, eventually, the whole course.
+and the whole course.
 
 ## exam-grader.py
 
@@ -69,3 +69,254 @@ With `--by-problem` the results file has one column per problem with a
 the student identifier is written once, in a column called `SID`.
 Randomized variants of one problem, named like `Question1.1_v1` and
 `Question1.1_v2`, are reported under the common name `Question1.1`.
+
+## course-grader.py
+
+Combine the scores of all the categories of a course (exams, lab,
+homework, clickers, extra credit, ...) into a total and a letter grade
+for every student on the roster.  Everything is described in a YAML
+file; `course-grader-example.yaml` is a documented example.
+
+The grader was tested on the grades of PHY122 Spring 2026 and used
+for those of PHY121 Fall 2026.  The example file is the configuration
+of neither course.
+
+```
+usage: course-grader.py [-h] [-s WHO] [-n] config
+
+positional arguments:
+  config             The YAML configuration file
+
+options:
+  -h, --help         show this help message and exit
+  -s, --student WHO  Print a detailed breakdown for one student, given by id
+                     or as 'Last, First' (may be repeated)
+  -n, --dry-run      Compute and print the summary but write no files
+```
+
+The configuration gives the roster, the output files, the letter
+scale and, for every category, its weight, the CSV with the scores,
+which column(s) hold them and their maximum, how the file names the
+students (id, name or email), and how many of the lowest scores to
+drop.  Score files are read as they come from the scanning centre,
+Pearson, Vevox or `exam-grader.py`: the header row is found
+automatically and Pearson's "Assigned Points:" row can supply the
+maxima.  The header row must give every column its own name.  A file
+that repeats a name there is refused with an error: some exports of
+Mastering Physics and Vevox write "Score" or "Response" above every
+score and the names of the assignments or questions on another row,
+and these names must first be put on the header row by hand.
+Students are matched by id when the file has one, otherwise by name;
+`aliases` map a student to a different name used in a file, or to
+several with `names`.
+A category can have `sections` with different settings for the
+students of each section of the roster: another file, other columns
+or another number of dropped scores.  A category that is an exam is
+marked with `exam: true`.
+
+The header row of a score file is the first row with a cell that is
+a name the script knows for the column of the ids, the last names or
+the emails, such as `OrgDefinedId`, `Student ID`, `Last Name` or
+`Email`.  The example lists these names.  A file that calls its
+columns otherwise names them with `id_column`, `last_name_column`,
+`first_name_column` and `email_column`.  `header_row` gives the
+number of the header row, the first row of the file being 1, when it
+is not found this way: the file has none of the known names, which
+stops the run with `No header row found`, or a row above the header
+holds one.  The roster has the names of its columns on its first
+row.  `roster_columns` names the columns with the ids and the names
+of the students when the roster calls them otherwise.
+
+The score of a category is the average, in percent, of its items
+after the drops.  The total is the sum of score × weight; the weights
+of extra-credit categories add on top of 100.  A student missing from
+a file gets 0 in that category and is listed in the printout, as are
+the rows of a file that match nobody on the roster.
+
+The letter is the one of the highest bound of `letter_grades` that
+the total reaches.  The total is first rounded, a half going up, to
+`round_digits` decimals or to `round_significant` significant digits:
+with two significant digits 89.5 becomes 90, 9.47 becomes 9.5 and
+104.6 becomes 100.  Give one of the two, or none for no rounding.
+When the total is rounded both results are kept.  The results file
+has `Total`, which is not rounded, with `Letter Without Rounding`,
+the letter that it would give, and `Rounded Total` with `Letter`, the
+letter of the student.  The Excel file has the same, by formula and
+as the script has them.  The file for Brightspace has the rounded
+total.  The printout lists the students whose letter the rounding
+changes.
+
+Every list of students in the printout is a table.  Its first row
+names the columns, which always start with `Last Name`, `First Name`,
+`ID` and `Section`.  What is not known is written `NA`: the id of a
+row from a file that has only names, the section of somebody who is
+not on the roster.
+
+With `dropped_scores`, CSV files receive the scores that were dropped
+as the lowest of a category (`drop_lowest`), to be checked against
+the file of its scores.  Every category with dropped scores has its
+own file, named as `dropped_scores` says with the name of the
+category before the extension: `dropped.csv` gives
+`dropped-homework.csv` and `dropped-clickers.csv`.  A file has one
+row per dropped score: `Last Name`, `First Name`, `ID`, `Section`,
+`Dropped Item` (the item as the file of the scores names it), `Score`
+and `Out Of` (the maximum of the item).  The lowest score is the
+lowest in percent.  Of equal scores the first one of the file is
+dropped, and a score that the file leaves empty counts as 0.
+
+With `excel`, an Excel file (`.xlsx`) holds the same grades as
+formulas, so that the calculation can be followed and checked in a
+spreadsheet: the program that opens the file computes every number
+itself from the scores.  No Python module is needed to write it.
+
+- The first sheet, `Total`, has a row per student with the score of
+  every category, the weights used for the student, and the total as
+  the sum of the scores times their weights.  The letter is looked up
+  on the scale of the sheet `Scale` for the rounded total, unless an
+  exception or `missed_letter` forces one, which `Forced Letter`
+  holds.  When the total is rounded, `Letter Without Rounding` is the
+  letter of the total as it is.  A weight that is not the one of the
+  configuration is yellow.
+- Then comes a sheet per category, with a row per student: the scores
+  as the file has them, each as a percent of its maximum, and the
+  score of the category as the mean of the percents without the lowest
+  ones.  A dropped score is orange.  A cell without a number counts
+  as 0 or is ignored, as the settings of the category say, and an item
+  that an exception leaves out reads `left out`.  The items that an
+  exception adds from the file of another section come after those of
+  the file.  A category whose sections are scored on different items
+  has a sheet for each, such as `clickers 01` and `clickers 69`.
+- Next to every total, letter and score of a category is the one that
+  the script computed (`Total By Grader`, ...), and `Difference` or
+  `Same Letter` compares the two.  The first row of a sheet gives the
+  largest difference of its column, which is 0 but for the last
+  decimals, and the number of letters that differ.
+
+The third row of a sheet names its columns and has the buttons that
+sort and filter the students.  `Total` finds the scores in the other
+sheets by the id of the student, so sorting a sheet changes no total.
+A score that is changed in the workbook changes the total and the
+letter next to those of the script, which shows what a correction
+would do.  The file stores no result for the formulas: a preview that
+does not compute, such as Quick Look, shows their cells empty.
+
+`exceptions` adjust single students: exclude a category and move its
+weight to the other categories (all of them in proportion to their
+weights, only those listed, or new weights given outright for some
+categories), drop more lowest scores, leave out
+particular items such as the clicker questions of a missed lecture,
+count the items that a student has in the file of another section,
+set a score by hand, or force a letter grade.  Every exception carries a note
+that is copied to the results.
+
+A student who moved from one section to another has scores in the
+files of both, and only those of the section on the roster count.
+`add` counts the others too:
+
+```
+exceptions:
+  - student: "Doe, Jane"
+    note: "Moved from section 2 to section 1 after lecture 2"
+    add: {clickers: {2: ["Lecture 1", "Lecture 2"]}}
+    drop: {clickers: ["Lecture 1 - *", "Lecture 2 - *"]}
+```
+
+The items named for section 2 are averaged with the items of the
+student's own section, and the lowest ones are dropped among all of
+them, as many as the student's own section drops.  `drop` leaves out
+the questions that section 1 asked before the move: without it they
+count as 0.  The breakdown of `-s` and the file of the dropped scores
+give an added item with its section, as `Lecture 1 (section 02)`.
+
+The results file repeats the roster columns and adds the score and the
+weight of every category, the total with and without extra credit, the
+letter and the notes.  The printed summary gives the mean of every
+category, the mean total and the letter counts for all the students
+and for each section of the roster.  With `plots`, a folder receives
+a histogram of the totals (with the letter bounds) and one of every
+category, each figure holding a panel for all the students and one
+per section (`plot_categories: false` keeps only the totals).  The
+histogram of an exam has one bar per point, as the plot of
+`exam-grader.py`; the others have bins of 5%.  The
+folder also gets a cumulative curve of the totals with the letter
+bounds, the share of the students below each total
+(`total-cumulative.png`), the number of students with every letter in
+a panel for all the students and one per section
+(`lettergrades-counts.png`), the mean score of every item
+of a category with several items (`homework-items.png`, ...) and, for
+the pairs of categories listed under `scatter`, one category against
+the other with a point per student (`scatter-homework-final.png`);
+`plot_prefix` goes in front of every figure's name.
+
+With `brightspace`, one more CSV holds the same grades in the layout
+that the gradebook of Brightspace imports, the one of the files it
+exports: `Last Name`, `First Name`, `OrgDefinedId`, a column per grade
+item and `End-of-Line Indicator` with `#` on every row.  The grade
+items are the categories under their `title`, then `Total` and
+`Letter`:
+
+```
+Last Name,First Name,OrgDefinedId,Midterm Points Grade <Numeric MaxPoints:12>,Homework Points Grade <Numeric MaxPoints:100>,Total Points Grade <Numeric MaxPoints:100>,Letter Text Grade,End-of-Line Indicator
+Doe,Jane,100000001,9,88.83,84,A-,#
+```
+
+An exam (`exam: true`, a single column worth a whole number of
+points) is given in points and any other category in percent.  The
+cell of a category that is excluded for a student is empty, and the
+minus of a letter is written as a hyphen.  An item with the same name
+in Brightspace receives the grades; to create the others, tick
+"Create new grade item when an unrecognized item is referenced" in
+the import.  `Total` is the rounded total when the total is rounded.
+A total above 100, which extra credit allows, is written as 100 in
+this file, and the printout lists the students concerned; the results
+file keeps their full total.
+
+The printout ends with lists of students to look at before the grades
+are final.  After the four columns above, every row gives the total
+and the letter:
+
+- the students who have a score of zero in a category and no
+  exception, with the categories concerned.  Extra credit is left
+  out.  When some categories are exams there are three lists, with
+  every student in one of them: a zero in exams only, in the other
+  categories (the assignments) only, in both;
+- the students who missed many labs, when the lab file has a column
+  with the number of missed labs: the category names it with
+  `missed_column` and gives with `missed_min` how many it takes to be
+  listed (`missed_column: "Missed Labs"` and `missed_min: 3` list who
+  missed 3 labs or more).  A student with an exception is listed too,
+  and marked.  With `missed_letter: F` these students get an F whatever
+  their total, for a course that a student fails by missing that many
+  labs.  The list then gives the letter that the total alone would
+  give, and the results file has a note such as `4 Missed Labs: letter
+  F`.  A letter forced by an exception goes first, so the title of the
+  list also counts how many got the F;
+- the students with a letter that is not on the scale of
+  `letter_grades`, such as the I of an incomplete, which only an
+  exception gives with `letter`.  There is a list for every such
+  letter.  A row also gives the letter that the total alone would
+  give and the notes of the student, which say why;
+- the students who have scores in the file of another section, for a
+  category whose `sections` read different files.  A student is read
+  from the file of their own section only, so these scores do not
+  count.  The row gives the file, how many of its items hold a score
+  above 0 for the student, and the score of the category that counts
+  now.  The scores that an exception counts with `add` are left out;
+- when the total is rounded, the students whose letter the rounding
+  changes, with the rounded total and the letter without the rounding;
+- the students that a bump of `near_bound` points (default 0.5) would
+  move to a higher letter, with the points needed.  When the total is
+  rounded the list counts with the rounding: a row gives the rounded
+  total too, and the points needed go up to the lowest total that is
+  rounded to the bound of that letter or above, 89.5 for a bound of 90
+  with whole numbers;
+- with `brightspace`, the students with a total above 100, which that
+  file gives as 100.
+
+PyYAML is used when installed; otherwise a small built-in reader
+handles the configuration.
+
+## Future work
+
+The plan is to look at refactoring the code, particularly
+`exam-grader.py`, because it is very long.
