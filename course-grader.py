@@ -1036,6 +1036,43 @@ for c in categories:
                 " 'letter_grades' (%s)" % (c, table.missedLetter, ", ".join(
                     str(l) for l, b in letters)))
 
+# The file for the registrar, "registrar": the letter of every student,
+# in the layout that Stony Brook takes for the final grades, by email
+# to submit_grades@stonybrook.edu.  It is the layout of an export of
+# Brightspace with the sections: the id, the username and the names of
+# the roster, the section, the letter and a last column with "#".
+# "registrar_section" is the text of the section, which changes every
+# semester.  "{section}" in it stands for the section of the student in
+# the roster, written as in the printout: "PHY 121.{section} Physics for
+# the Life Sciences I - Fall 2026" gives "PHY 121.01 Physics for the
+# Life Sciences I - Fall 2026" to a student of section 1.  The usernames
+# come from the column "Username" of the roster.  The run stops when the
+# file is asked for and the scale of the letters, the text of the
+# section, the column of the usernames or the column of the sections
+# that "{section}" needs is missing.
+registrar = config.get("registrar")
+registrarSection = config.get("registrar_section")
+usernameColumn = FindColumn(roster.fields, ["Username", "USERNAME"])
+if registrar:
+    if not letters:
+        raise RuntimeError("'registrar' writes the letters of the students,"
+                           " which needs 'letter_grades'")
+    if not isinstance(registrarSection, str) or not registrarSection.strip():
+        raise RuntimeError(
+            "'registrar' needs 'registrar_section', the text of the section"
+            " in the file for the registrar, in quotes, such as \"PHY"
+            " 121.{section} Physics for the Life Sciences I - Fall 2026\"")
+    registrarSection = registrarSection.strip()
+    if usernameColumn is None:
+        raise RuntimeError(
+            "The file for the registrar needs the username of every"
+            " student, and the roster has no 'Username' column: its columns"
+            " are %s" % ", ".join(roster.fields))
+    if "{section}" in registrarSection and sectionColumn not in roster.fields:
+        raise RuntimeError(
+            "'registrar_section' has {section}, the section of the student,"
+            " and the roster has no '%s' column" % sectionColumn)
+
 # The passing requirements: the parts of the course, such as the
 # lecture and the lab, that a student must pass each on its own.
 # "passing_requirements" names every part with its regular categories,
@@ -1657,6 +1694,39 @@ if brightspace:
     capped.sort(key=lambda r: -r["total"])
     PrintTable(LIST_COLUMNS, [ListCells(r) for r in capped], right=[4])
 
+# The students whose username, or whose section that "registrar_section"
+# asks for, is not in the roster: their cell is empty in the file for
+# the registrar, and a warning lists them.  A text of the section
+# without "{section}" is the same for every student, and a warning says
+# so when the roster has several sections.
+def Username(student):
+    return str(student["row"].get(usernameColumn) or "").strip()
+def RegistrarSection(student):
+    if "{section}" not in registrarSection: return registrarSection
+    section = Section(student)
+    return registrarSection.replace("{section}", SectionNumber(section)) \
+        if section else ""
+if registrar:
+    for what, column, missing in (
+            ("username", "Username",
+             [r for r in results if not Username(r["student"])]),
+            ("section", "Section",
+             [r for r in results if not RegistrarSection(r["student"])])):
+        if missing:
+            Warn('The roster has no %s for %d student%s, whose "%s" cell is'
+                 ' empty in the file for the registrar:' % (
+                     what, len(missing), "" if len(missing) == 1 else "s",
+                     column))
+            PrintTable(STUDENT_COLUMNS,
+                       [StudentCells(r["student"]) for r in missing],
+                       indent="     ")
+    numbers = [SectionNumber(s) for s in rosterSections if s]
+    if "{section}" not in registrarSection and len(numbers) > 1:
+        Warn('"registrar_section" has no {section}, so every student has the'
+             ' section "%s" in the file for the registrar, although the'
+             ' roster has the sections %s' % (registrarSection,
+                                               ", ".join(numbers)))
+
 # Detailed breakdown for the requested students.
 for who in options.students:
     student = roster.Find(who)
@@ -1773,6 +1843,22 @@ if brightspace:
                     r["letter"].replace("\u2212", "-"), "#"]
             writer.writerow(row)
     print("Brightspace file written to", Path(brightspace))
+
+# The file for the registrar: a row per student of the roster, in its
+# order.  The minus of a letter is written as a hyphen ("A-"), as in
+# the file for Brightspace.
+if registrar:
+    with io.open(Path(registrar), "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["OrgDefinedId", "Username", "Last Name",
+                         "First Name", "Section", "Grade Text Grade <Text>",
+                         "End-of-Line Indicator"])
+        for r in results:
+            s = r["student"]
+            writer.writerow([s["SID"], Username(s), s["LASTNAME"],
+                             s["FIRSTNAME"], RegistrarSection(s),
+                             r["letter"].replace("\u2212", "-"), "#"])
+    print("Registrar file written to", Path(registrar))
 
 # The files of the dropped scores: the scores that were dropped as the
 # lowest of a category ("drop_lowest"), to be checked against the file

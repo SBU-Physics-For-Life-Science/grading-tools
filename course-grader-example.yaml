@@ -20,7 +20,9 @@
 #     first_name_column: "Given Name"
 # A column named there that the roster does not have stops the run
 # with an error.  The section is not set there: it is read from the
-# column "Section", or from the one that "section_column" names.
+# column "Section", or from the one that "section_column" names.  The
+# usernames, which only the file for the registrar needs (see
+# "registrar" below), are read from the column "Username".
 roster: phy122-2026_roster.csv
 
 # The output.  "output" holds the roster columns, the score of every
@@ -79,6 +81,32 @@ brightspace: phy122-2026-grades-brightspace.csv
 # results file and the Excel file keep the full total.  Either way
 # the printout lists the students with a total above 100.
 brightspace_cap_total: true
+
+# "registrar" is one more file, with the letter of every student in
+# the layout that Stony Brook takes for the final grades, by email to
+# submit_grades@stonybrook.edu.  It is the layout of an export of
+# Brightspace with the sections:
+#   OrgDefinedId, Username, Last Name, First Name, Section,
+#   Grade Text Grade <Text> (the letter), End-of-Line Indicator with
+#   "#" on every row
+# The id, the username and the names come from the roster, which needs
+# a column "Username" for this file.  The letter is the one of the
+# results file, with the minus written as a hyphen: A, A-, B+, ...
+# "registrar_section" is the text of the section, which changes every
+# semester.  Write it in quotes.  "{section}" in it stands for the
+# section of the student in the roster, written as in the printout:
+# with the line below a student of section 1 gets
+#   PHY 122.01 Physics for the Life Sciences II - Spring 2026
+# Without "{section}" every student gets the same text, and the
+# printout gives a warning when the roster has several sections.  The
+# run stops when "registrar" is given and "registrar_section",
+# "letter_grades", the column of the usernames or the column of the
+# sections that "{section}" needs is missing.  A student without a
+# username or a section in the roster gets an empty cell, and the
+# printout lists them in a warning.  Leave the lines out for no such
+# file.
+registrar: phy122-2026-grades-registrar.csv
+registrar_section: "PHY 122.{section} Physics for the Life Sciences II - Spring 2026"
 
 # "dropped_scores" names the files with the scores that were dropped
 # as the lowest of a category ("drop_lowest"), to be checked against
