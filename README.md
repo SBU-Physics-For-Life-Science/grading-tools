@@ -348,10 +348,10 @@ that the gradebook of Brightspace imports, the one of the files it
 exports: `Last Name`, `First Name`, `OrgDefinedId`, a column per grade
 item and `End-of-Line Indicator` with `#` on every row.  The grade
 items are the categories under their `title`, then `Total` and
-`Letter`:
+`Grade`, the letter:
 
 ```
-Last Name,First Name,OrgDefinedId,Midterm Points Grade <Numeric MaxPoints:12>,Homework Points Grade <Numeric MaxPoints:100>,Total Points Grade <Numeric MaxPoints:100>,Letter Text Grade,End-of-Line Indicator
+Last Name,First Name,OrgDefinedId,Midterm Points Grade <Numeric MaxPoints:12>,Homework Points Grade <Numeric MaxPoints:100>,Total Points Grade <Numeric MaxPoints:100>,Grade Text Grade <Text>,End-of-Line Indicator
 Doe,Jane,100000001,9,88.83,84,A-,#
 ```
 
@@ -381,6 +381,42 @@ Write the line, with `true` or `false`, to make the choice and to
 have no warning.  The cap is for the file for Brightspace only: the
 results file and the Excel file keep the full total.  Either way the
 printout lists the students with a total above 100.
+
+With `registrar`, one more CSV holds the letters in the layout that
+Stony Brook takes for the final grades, by email to
+submit_grades@stonybrook.edu.  It is the layout of an export of
+Brightspace with the sections:
+
+```
+OrgDefinedId,Username,Last Name,First Name,Section,Grade Text Grade <Text>,End-of-Line Indicator
+100000001,jdoe,Doe,Jane,PHY 121.01 Physics for the Life Sciences I - Fall 2026,A-,#
+```
+
+The id, the username and the names come from the roster, which needs
+a `Username` column for this file, as a roster exported from
+Brightspace has.  `registrar_section` is the text of the section,
+which changes every semester.  `{section}` in it stands for the
+section of the student in the roster, written as in the printout:
+
+```
+registrar: phy121-2026-grades-registrar.csv
+registrar_section: "PHY 121.{section} Physics for the Life Sciences I - Fall 2026"
+```
+
+gives `PHY 121.01 Physics for the Life Sciences I - Fall 2026` to a
+student of section 1, and the same text with `PHY 121.69` to a
+student of section 69.  Write the text in quotes.  A text without
+`{section}` is the same for every student, and the printout gives a
+warning when the roster has several sections.  The letter is the one
+of the results file, with the minus written as a hyphen (`A-`), and
+every row ends with `#`.
+
+The run stops with an error when `registrar` is given without
+`registrar_section` or without `letter_grades`, when the roster has no
+`Username` column, or when the text has `{section}` and the roster has
+no column of sections.  A student whose username or section is empty
+in the roster gets an empty cell, and a warning in the printout lists
+these students.
 
 The printout ends with lists of students to look at before the grades
 are final.  After the four columns above, every row gives the total

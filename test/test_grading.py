@@ -2123,7 +2123,7 @@ class TestCourseGrader(Workspace):
             "Lab Points Grade <Numeric MaxPoints:100>",
             "Bonus Points Grade <Numeric MaxPoints:100>",
             "Total Points Grade <Numeric MaxPoints:100>",
-            "Letter Text Grade", "End-of-Line Indicator"])
+            "Grade Text Grade <Text>", "End-of-Line Indicator"])
         self.assertEqual(rows, [
             ["Alpha", "Ann", ANN, "4", "100", "90", "100", "100", "A", "#"],
             ["Beta", "Bob", BOB, "", "50", "60", "0", "56", "F", "#"],
@@ -2178,6 +2178,13 @@ class TestCourseGrader(Workspace):
         proc = self.Course("course.yaml", check=False)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("2 grade items named 'Total'", proc.stdout + proc.stderr)
+        self.assertFalse(os.path.exists(self.File("grades.csv")))
+        self.assertFalse(os.path.exists(self.File("brightspace.csv")))
+        # The same for a category titled "Grade", the item of the letter.
+        Configure("title: Bonus", "title: Grade")
+        proc = self.Course("course.yaml", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("2 grade items named 'Grade'", proc.stdout + proc.stderr)
         self.assertFalse(os.path.exists(self.File("grades.csv")))
         self.assertFalse(os.path.exists(self.File("brightspace.csv")))
         # Without "brightspace" only the results are written, and the
@@ -2303,6 +2310,170 @@ class TestCourseGrader(Workspace):
                           " not " + shown, proc.stdout + proc.stderr)
             self.assertFalse(os.path.exists(self.File("grades.csv")))
             self.assertFalse(os.path.exists(self.File("brightspace.csv")))
+
+    # The lines that ask for the file for the registrar, and the text of
+    # the section that they give to a student of section 1 or 2.
+    REGISTRAR = ('registrar: registrar.csv\n'
+                 'registrar_section: "PHY 100.{section} Mock Physics -'
+                 ' Fall 2026"\n')
+    MOCK_SECTION = "PHY 100.%s Mock Physics - Fall 2026"
+
+    def WithRegistrar(self, lines=REGISTRAR, edit=None):
+        # Writes the mock course with these lines at its end, by default
+        # those that ask for the file for the registrar.  "edit" changes
+        # the rest of the configuration first.
+        with open(os.path.join(DATA, "course.yaml"), encoding="utf-8") as f:
+            text = f.read()
+        if edit is not None: text = edit(text)
+        with open(self.File("course.yaml"), "w", encoding="utf-8") as f:
+            f.write(text + "\n" + lines)
+
+    def Registrar(self):
+        # The file for the registrar: its bytes, its header and its rows.
+        with open(self.File("registrar.csv"), "rb") as f:
+            raw = f.read()
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8"), newline="")))
+        return raw, rows[0], rows[1:]
+
+    def test_registrar_file(self):
+        # The letters in the layout that Stony Brook takes for the final
+        # grades: the id, the username and the names of the roster, the
+        # text of "registrar_section" with the section of the student in
+        # place of {section}, the letter of the results file and "#".
+        # Carl's I comes from an exception.
+        self.WithRegistrar()
+        out = self.Course("course.yaml").stdout
+        self.assertIn("Registrar file written to", out)
+        self.assertNotIn("WARNING", out)
+        raw, header, rows = self.Registrar()
+        self.assertEqual(header, [
+            "OrgDefinedId", "Username", "Last Name", "First Name", "Section",
+            "Grade Text Grade <Text>", "End-of-Line Indicator"])
+        one, two = self.MOCK_SECTION % "01", self.MOCK_SECTION % "02"
+        self.assertEqual(rows, [
+            [ANN, "aalpha", "Alpha", "Ann", one, "A", "#"],
+            [BOB, "bbeta", "Beta", "Bob", one, "F", "#"],
+            [CARL, "cgamma", "Gamma", "Carl", two, "I", "#"],
+            [DANA, "ddelta", "Delta", "Dana", two, "F", "#"],
+            [EVE, "eepsilon", "Epsilon", "Eve", two, "B", "#"]])
+        self.assertEqual([row[5] for row in rows], self.Letters())
+        # No byte order mark, and lines that end as in the file for
+        # Brightspace.
+        self.assertTrue(raw.startswith(b"OrgDefinedId,Username,Last Name,"))
+        self.assertEqual(raw.count(b"#\r\n"), 5)
+        self.assertEqual(raw.count(b"\n"), 6)
+        # A dry run writes no such file.
+        os.remove(self.File("registrar.csv"))
+        self.Course("-n", "course.yaml")
+        self.assertFalse(os.path.exists(self.File("registrar.csv")))
+        # Without "registrar" there is no such file either.
+        self.WithRegistrar("")
+        out = self.Course("course.yaml").stdout
+        self.assertFalse(os.path.exists(self.File("registrar.csv")))
+        self.assertNotIn("registrar", out.lower())
+
+    def test_registrar_variants(self):
+        # A letter with a minus gets a hyphen, as in the file for
+        # Brightspace, and the file is then all ASCII.
+        def Minus(text):
+            old = "{A: 90, B: 80,"
+            self.assertIn(old, text)
+            return text.replace(old, '{A: 90, "B\u2212": 80,')
+        self.WithRegistrar(edit=Minus)
+        self.Course("course.yaml")
+        self.assertEqual(self.Letters()[4], "B\u2212")
+        raw, header, rows = self.Registrar()
+        self.assertEqual(rows[4][5], "B-")
+        self.assertEqual(raw.decode("ascii"), raw.decode("utf-8"))
+        # A text without {section} is the same for every student.  The
+        # roster has two sections, and a warning says so.
+        same = "PHY 100.01 Mock Physics - Fall 2026"
+        self.WithRegistrar('registrar: registrar.csv\n'
+                           'registrar_section: "%s"\n' % same)
+        out = self.Course("course.yaml").stdout
+        raw, header, rows = self.Registrar()
+        self.assertEqual([row[4] for row in rows], [same] * 5)
+        self.assertIn('WARNING: "registrar_section" has no {section}, so'
+                      ' every student has the section "%s" in the file for'
+                      ' the registrar, although the roster has the sections'
+                      ' 01, 02\n' % same, out)
+        # A student whose username or section is empty in the roster has
+        # an empty cell, and a warning lists them: here Bob has no
+        # username and Eve no section.
+        self.WithRegistrar()
+        self.Replace("roster.csv", "%s,bbeta," % BOB, "%s,," % BOB)
+        self.Replace("roster.csv", "Epsilon,Eve,2", "Epsilon,Eve,")
+        out = self.Course("course.yaml").stdout
+        raw, header, rows = self.Registrar()
+        self.assertEqual(rows[1], [BOB, "", "Beta", "Bob",
+                                   self.MOCK_SECTION % "01", "F", "#"])
+        self.assertEqual(rows[4], [EVE, "eepsilon", "Epsilon", "Eve", "",
+                                   "B", "#"])
+        self.assertRegex(
+            out, r'WARNING: The roster has no username for 1 student, whose'
+                 r' "Username" cell is empty in the file for the registrar:\n'
+                 r"\s+" + STUDENT + r"\n\s+Beta\s+Bob\s+100000002\s+01\n")
+        self.assertRegex(
+            out, r'WARNING: The roster has no section for 1 student, whose'
+                 r' "Section" cell is empty in the file for the registrar:\n'
+                 r"\s+" + STUDENT + r"\n\s+Epsilon\s+Eve\s+100000005\s+NA\n")
+
+    def test_bad_registrar_is_rejected(self):
+        def Rejected(lines, message, edit=None):
+            self.WithRegistrar(lines, edit)
+            self.Stops("course.yaml", message)
+            self.assertFalse(os.path.exists(self.File("registrar.csv")))
+        # The text of the section is needed, in quotes.
+        needed = ("'registrar' needs 'registrar_section', the text of the"
+                  " section in the file for the registrar, in quotes, such as"
+                  ' "PHY 121.{section} Physics for the Life Sciences I - Fall'
+                  ' 2026"')
+        Rejected("registrar: registrar.csv\n", needed)
+        Rejected('registrar: registrar.csv\nregistrar_section: ""\n', needed)
+        Rejected("registrar: registrar.csv\nregistrar_section: 121\n", needed)
+        # The file has the letters, which need a scale.
+        def NoScale(text):
+            old = "letter_grades: {A: 90, B: 80, C: 70, D: 60, F: 0}\n"
+            self.assertIn(old, text)
+            return text.replace(old, "")
+        Rejected(self.REGISTRAR, "'registrar' writes the letters of the"
+                 " students, which needs 'letter_grades'", NoScale)
+        # The usernames come from the roster.
+        with open(self.File("roster.csv")) as f: lines = f.read().splitlines()
+        self.assertEqual(lines[0].split(",")[1], "Username")
+        def Roster(dropped):
+            # The roster without one of its columns.
+            with open(self.File("roster.csv"), "w") as f:
+                f.write("\n".join(",".join(cell for i, cell
+                                           in enumerate(line.split(","))
+                                           if i != dropped)
+                                  for line in lines) + "\n")
+        Roster(1)
+        Rejected(self.REGISTRAR, "The file for the registrar needs the"
+                 " username of every student, and the roster has no"
+                 " 'Username' column: its columns are OrgDefinedId, Last"
+                 " Name, First Name, Section")
+        # {section} needs the sections of the roster.  The homework of the
+        # mock course has settings by section, which need them as well,
+        # so these settings go first.
+        def NoSections(text):
+            kept = [l for l in text.splitlines(True)
+                    if not l.startswith("    sections:")
+                    and not l.startswith("      1: {drop_lowest")]
+            self.assertEqual(len(kept), len(text.splitlines()) - 2)
+            return "".join(kept)
+        Roster(4)
+        Rejected(self.REGISTRAR, "'registrar_section' has {section}, the"
+                 " section of the student, and the roster has no 'Section'"
+                 " column", NoSections)
+        # Without {section} the roster needs no sections.
+        self.WithRegistrar('registrar: registrar.csv\n'
+                           'registrar_section: "PHY 100.01 Mock"\n',
+                           NoSections)
+        out = self.Course("course.yaml").stdout
+        raw, header, rows = self.Registrar()
+        self.assertEqual([row[4] for row in rows], ["PHY 100.01 Mock"] * 5)
+        self.assertNotIn("WARNING", out)
 
     def test_dry_run_writes_nothing(self):
         out = self.Course("-n", "course.yaml").stdout
