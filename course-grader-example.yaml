@@ -146,6 +146,53 @@ passing_requirements:
     minimum: 45
     letter: F
 
+# Exam participation is a separate condition for passing. A recorded
+# numeric score (including zero) counts as completed. A missing row or
+# empty/unassigned score is a missed exam; an explicitly excluded exam
+# does not count unless exam_status confirms it was completed. An
+# unexcused missed exam counts as zero, with its weight unchanged.
+# A student who misses the final or both midterms fails unless a manual
+# letter exception applies. For documented absences requiring a make-up,
+# use letter: I with a note. Excuse one missed midterm with exclude and
+# redistribute, as in the examples below.
+#
+# Exam input format (the CSV files named by the exam categories):
+# Each required exam must have a single score column, e.g. "Score".
+# A student who did not take the exam should either be absent from that
+# exam's CSV or have an empty score cell. The missing-value markers
+# "-", "N/A", "n/a", and the configured not_assigned markers (default
+# "--") also indicate no recorded score.
+#
+# For example, in final-results.csv:
+#   ID,Score
+#   100000010,12
+#   100000011,0
+#   100000012,
+# Student 100000010 took the exam and earned 12 points; 100000011
+# took it and earned zero; 100000012 has no recorded score. A roster
+# student absent from this CSV also has no recorded score.
+#
+# IMPORTANT: If an export encodes absence as a numeric zero, the grader
+# cannot distinguish it from a genuine zero without attendance records.
+# Verify the zero-score attendance list in the printout before finalizing
+# grades and identify each known absence (under exceptions), e.g.:
+#   - student: 100000011
+#     note: "Verified absence from final; export contains a placeholder zero"
+#     exam_status: {final: missed}
+# Use exam_status: {final: completed} to confirm a genuine zero. This
+# does not change the score or the excuse policy. If the absence is
+# excused and a make-up is needed, add letter: I to the exception.
+#
+# Blank cells must still be present in well-formed CSV rows (e.g. the
+# trailing comma above); a truncated/malformed row is a file error.
+exam_requirements:
+  - categories: [midterm1, midterm2]
+    minimum_completed: 1
+    letter: F
+  - categories: [final]
+    minimum_completed: 1
+    letter: F
+
 # Additional allowed manual letters (beyond letter_grades):
 allowed_extra_letters: [I]
 
@@ -349,6 +396,13 @@ aliases:
 #                 To drop an added item specifically, use its full label,
 #                 e.g. "Lecture 1 (section 02)"; globs can match both.
 #   set           {category: score} sets a score (in percent) by hand
+#   exam_status   {exam: missed} identifies a verified absence even
+#                 when a CSV records zero. {exam: completed} confirms
+#                 attendance; a source score or explicit set is required.
+#                 Only exams in exam_requirements can be specified.
+#                 This changes attendance, not the excuse policy: use
+#                 exclude to redistribute an excused midterm or letter: I
+#                 for an excused absence requiring a make-up exam.
 #   letter        forces an allowed letter grade (I, F, ...), overriding
 #                 automatic failure rules. Conflicting exceptions are refused.
 #                 The printout
