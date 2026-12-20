@@ -2315,11 +2315,14 @@ if plots:
         fig.tight_layout(); fig.savefig(path, facecolor=surface); plt.close(fig)
 
     def ShortLabels(names):
-        # Strip what all the item names share, e.g. "Lecture 05 Homework"
-        # becomes "05"; returns the labels and the stripped text.
+        # Strip the parts that all the item names share at the start and
+        # at the end, as os.path.commonpath finds them: the parts of a
+        # path, split at "/".  A name without a "/" is one part, so names
+        # that differ are kept whole.  Returns the labels and the
+        # stripped text.
         if len(names) < 2: return list(names), ""
-        prefix = os.path.commonprefix(names)
-        suffix = os.path.commonprefix([n[::-1] for n in names])[::-1]
+        prefix = os.path.commonpath(names)
+        suffix = os.path.commonpath([n[::-1] for n in names])[::-1]
         if len(prefix) + len(suffix) >= min(len(n) for n in names):
             suffix = ""
         short = [n[len(prefix):len(n) - len(suffix)] or n for n in names]
