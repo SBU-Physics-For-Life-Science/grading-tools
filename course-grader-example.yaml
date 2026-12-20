@@ -60,12 +60,25 @@ scatter: [[homework, final], [clickers, final], [midterm1, final]]
 #   Total Points Grade <Numeric MaxPoints:100>
 #   Letter Text Grade                               A, A-, B+, ...
 # The cell of a category excluded for a student is empty.  "Total" is
-# the rounded total when the total is rounded.  A total above 100
-# (extra credit) is written as 100 in this file only, and the
-# printout lists the students concerned.  An item with the same
+# the rounded total when the total is rounded.  An item with the same
 # name in Brightspace receives the grades, and the import can create
 # the others.  Leave the line out for no such file.
 brightspace: phy122-2026-grades-brightspace.csv
+
+# "brightspace_cap_total" caps the total in the file for Brightspace.
+# Why: Brightspace does not allow a grade above the maximum of its
+# grade item, which is 100 for "Total", and extra credit can take the
+# total of a student above 100.  How to use it:
+#   brightspace_cap_total: true    a total above 100 is written as 100
+#   brightspace_cap_total: false   a total above 100 is written as it
+#                                  is, for example 102
+# The default is false.  Without the line the totals are written as
+# they are, and the printout gives a warning that names this option.
+# Write the line, with true or false, to make the choice and to have
+# no warning.  The cap is for the file for Brightspace only: the
+# results file and the Excel file keep the full total.  Either way
+# the printout lists the students with a total above 100.
+brightspace_cap_total: true
 
 # "dropped_scores" names the files with the scores that were dropped
 # as the lowest of a category ("drop_lowest"), to be checked against
@@ -174,13 +187,25 @@ round_digits: 0
 #                 A file where none of the id, last name and email
 #                 columns has a known name also needs "header_row"
 #   exclude_columns  pattern(s) of columns to leave out of "columns"
-#   missing_item  "zero" (default) or "ignore" for an item left blank
+#   missing_item  "zero" (default) or "ignore" for an item left blank.
+#                 An empty cell that counts as 0 gives a warning: the
+#                 printout lists the students with such cells, with
+#                 how many and which items
+#   warn_empty_cells  false leaves that warning out, for a category
+#                 with too many empty cells to list (default true).
+#                 At the top level, outside the categories, it holds
+#                 for every category that does not set its own
 #   not_assigned  "ignore" (default) or "zero" for Pearson's "--", an
 #                 item that was not assigned to the student.  At the
 #                 top level, outside the categories, "not_assigned"
 #                 is another setting: the list of the texts that mark
 #                 such an item, in place of "--", as
 #                 not_assigned: ["--", "EX"]
+#                 A cell with any other text in place of a number (W,
+#                 INC, N/A, ...) is treated as an empty cell, and the
+#                 printout always warns about it, with the student,
+#                 the item and the text: no setting leaves that
+#                 warning out
 #   sections      {section: {...}} settings that replace the above for
 #                 the students of a section of the roster (its "Section"
 #                 column, or "section_column" at the top level): another
@@ -225,10 +250,10 @@ categories:
   final:
     title: Final
     exam: true
-    weight: 20
+    weight: 23
     file: final-results.csv        # from exam-grader.py
     column: Score
-    max: 23
+    max: 20
   lab:
     title: Lab
     weight: 25
@@ -253,6 +278,7 @@ categories:
     file: clickers-brightspace.csv   # section 69 (not listed below): the
     columns: "Lecture *"             #   Brightspace export, one column
     max: 1                           #   per lecture, no drop
+    warn_empty_cells: false          # too many unanswered questions to list
     sections:
       1:                             # section 01: Vevox instead
         file: graded_clickers.csv    # one column per question, 0/50/100

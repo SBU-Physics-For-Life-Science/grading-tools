@@ -7,6 +7,8 @@
 roster: roster.csv
 output: grades.csv
 brightspace: brightspace.csv
+# A total above 100 is written as 100 in the file for Brightspace.
+brightspace_cap_total: true
 excel: grades.xlsx
 dropped_scores: dropped.csv
 plots: plots

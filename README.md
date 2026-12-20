@@ -133,6 +133,34 @@ of extra-credit categories add on top of 100.  A student missing from
 a file gets 0 in that category and is listed in the printout, as are
 the rows of a file that match nobody on the roster.
 
+An empty cell in a column of scores counts as 0, and the printout
+warns about it: for every category it lists the students with empty
+cells that count as 0, with how many and which items.  A category
+with too many of them to list leaves the warning out with
+`warn_empty_cells: false`.  Set at the top level, outside the
+categories, it holds for every category that does not set its own.
+With `missing_item: ignore` an empty cell does not count, so there is
+no warning.  A cell with a text in place of a number, such as `W`,
+`INC` or `N/A`, is treated as an empty cell.  The printout always
+warns about it, with the student, the item, the text and whether it
+counted as 0, and no setting leaves that warning out:
+
+```
+WARNING: homework: 3 empty cells counted as 0, for 2 students (not listed with "warn_empty_cells: false"):
+     Last Name  First Name  ID         Section  Empty Cells  Items
+     Beta       Bob         100000002  01                 2  HW 1, HW 3
+     Epsilon    Eve         100000005  02                 1  HW 3
+WARNING: lab: 1 cell with a text in place of a number:
+     Last Name  First Name  ID         Section  Item  Text  Counted As
+     Gamma      Carl        100000003  02       Lab   W     0
+```
+
+The texts that `not_assigned` lists at the top level, Pearson's `--`
+unless it says otherwise, mark an item that was not assigned to the
+student and are not reported.  There is no warning either for a
+category that is excluded for the student, for one whose score an
+exception sets, or for an item that an exception leaves out.
+
 The letter is the one of the highest bound of `letter_grades` that
 the total reaches.  The total is first rounded, a half going up, to
 `round_digits` decimals or to `round_significant` significant digits:
@@ -267,9 +295,25 @@ minus of a letter is written as a hyphen.  An item with the same name
 in Brightspace receives the grades; to create the others, tick
 "Create new grade item when an unrecognized item is referenced" in
 the import.  `Total` is the rounded total when the total is rounded.
-A total above 100, which extra credit allows, is written as 100 in
-this file, and the printout lists the students concerned; the results
-file keeps their full total.
+
+`brightspace_cap_total` caps the total in this file.  Brightspace does
+not allow a grade above the maximum of its grade item, which is 100
+for `Total`, and extra credit can take the total of a student above
+100.  With `brightspace_cap_total: true` such a total is written as
+100.  With `brightspace_cap_total: false` it is written as it is, for
+example 102.  The default is `false`.  A configuration that has
+`brightspace` and no `brightspace_cap_total` line gets the totals as
+they are, and this warning in the printout, above the list of the
+students concerned:
+
+```
+WARNING: "brightspace_cap_total" is not in the configuration, so the default false is used: the file for Brightspace has the totals above 100 as they are.  Brightspace does not allow a grade above 100, the maximum of the item "Total".  Write "brightspace_cap_total: true" to write these totals as 100, or "brightspace_cap_total: false" to keep them as they are without this warning
+```
+
+Write the line, with `true` or `false`, to make the choice and to
+have no warning.  The cap is for the file for Brightspace only: the
+results file and the Excel file keep the full total.  Either way the
+printout lists the students with a total above 100.
 
 The printout ends with lists of students to look at before the grades
 are final.  After the four columns above, every row gives the total
@@ -311,7 +355,8 @@ and the letter:
   rounded to the bound of that letter or above, 89.5 for a bound of 90
   with whole numbers;
 - with `brightspace`, the students with a total above 100, which that
-  file gives as 100.
+  file gives as 100 with `brightspace_cap_total: true` and as it is
+  otherwise.
 
 PyYAML is used when installed; otherwise a small built-in reader
 handles the configuration.

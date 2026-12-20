@@ -193,18 +193,28 @@ def NameFromEmail(email):
 NOT_ASSIGNED = ["--"]
 
 def ParseNumber(text):
-    # Returns a float, or None if the cell holds no number.
+    # Returns a float, or None if the cell holds no number: an empty
+    # cell, a text of "not_assigned", or any other text, such as "W",
+    # "N/A", "-", "nan" or "inf".
     if text is None: return None
     text = text.strip().replace("%", "")
-    if text in ("", "-", "nan", "NaN", "N/A", "n/a") or text in NOT_ASSIGNED:
-        return None
-    try: return float(text)
+    if text == "" or text in NOT_ASSIGNED: return None
+    try: value = float(text)
     except ValueError: return None
+    return value if math.isfinite(value) else None
 
 def NotAssigned(text):
     # Pearson writes "--" for an item that was not assigned to the
     # student; such an item is ignored rather than scored 0.
     return text is not None and text.strip() in NOT_ASSIGNED
+
+def CellKind(text):
+    # What the cell of a score holds: "number", "empty", "not assigned"
+    # for a text of "not_assigned", or "text" for any other text.
+    if ParseNumber(text) is not None: return "number"
+    if text is None or text.strip() == "": return "empty"
+    if NotAssigned(text): return "not assigned"
+    return "text"
 
 def ColumnLetters(index):
     # The name a spreadsheet gives to a column: A for the first one
@@ -516,10 +526,17 @@ class ScoreTable:
 # the section, as in "Lecture 3 (section 02)".  A student with added
 # items who is not in the file of their own section has a 0 in every
 # item of it, or none of its items with missingStudent "ignore".
+#
+# "noted" receives the cells of the student to warn about, each as
+# (kind, name of the item, text of the cell, whether it counts as 0):
+# an "empty" cell that counts as 0, unless warnEmpty is false (the
+# "warn_empty_cells" of the file of the item), and a "text" in place of
+# a number, which is treated as an empty cell and always noted.  An
+# item that an exception leaves out is not noted.
 def ItemValue(name, cell, maximum, missingItem, notAssigned):
     # One item as (name, value, maximum, percent).  The percent is None
-    # for an item that does not count: an empty cell that is ignored,
-    # or an item that was not assigned to the student.
+    # for an item that does not count: a cell without a number that is
+    # ignored, or an item that was not assigned to the student.
     v = ParseNumber(cell)
     if v is None:
         if missingItem == "ignore" or (
@@ -529,13 +546,20 @@ def ItemValue(name, cell, maximum, missingItem, notAssigned):
     return (name, v, maximum, 100.0*v/maximum)
 
 def CategoryScore(table, student, dropLowest, missingItem, dropItems=(),
-                  notAssigned="ignore", added=(), missingStudent="zero"):
+                  notAssigned="ignore", added=(), missingStudent="zero",
+                  warnEmpty=True, noted=None):
     row = table.Lookup(student)
+    inFile = row is not None
     if row is None:
         if not added: return None, list()
         if missingStudent != "ignore": row = dict()
     def Named(column):
         return any(fnmatch.fnmatchcase(column, d) for d in dropItems)
+    def Note(item, cell, warn):
+        if noted is None: return
+        kind, counted = CellKind(cell), item[3] is not None
+        if kind == "text" or (kind == "empty" and counted and warn):
+            noted.append((kind, item[0], (cell or "").strip(), counted))
     values = list()
     for column, maximum in (table.items if row is not None else ()):
         if Named(column):
@@ -543,6 +567,8 @@ def CategoryScore(table, student, dropLowest, missingItem, dropItems=(),
         else:
             values.append(ItemValue(column, row.get(column), maximum,
                                     missingItem, notAssigned))
+            # A student who is not in the file has no cell there.
+            if inFile: Note(values[-1], row.get(column), warnEmpty)
     for section, spec, otherRow, items in added:
         for column, maximum in items:
             name = "%s (section %s)" % (column, section)
@@ -553,6 +579,8 @@ def CategoryScore(table, student, dropLowest, missingItem, dropItems=(),
                 values.append(ItemValue(name, otherRow.get(column), maximum,
                                         spec["missing_item"],
                                         spec["not_assigned"]))
+                Note(values[-1], otherRow.get(column),
+                     spec["warn_empty_cells"])
     scored = [v for v in values if v[3] is not None]
     scored.sort(key=lambda v: v[3])
     dropped = scored[:dropLowest] if dropLowest > 0 else list()
@@ -765,6 +793,20 @@ for a in config.get("aliases", None) or list():
     names = a.get("names") or [a.get("name")]
     for name in names: roster.AddAlias(a.get("student", ""), name)
 
+def TrueOrFalse(value, what):
+    # A setting that is true or false: anything else stops the run.
+    if not isinstance(value, bool):
+        raise RuntimeError("%s must be true or false, not %r" % (what, value))
+    return value
+
+# An empty cell in a column of scores counts as 0 and the printout
+# lists it as a warning, unless "missing_item" is "ignore".
+# "warn_empty_cells: false" leaves these warnings out: at the top level
+# for every category, in a category (or in a section of it) for that
+# one, which goes before the top level.
+warnEmptyCells = TrueOrFalse(config.get("warn_empty_cells", True),
+                             "'warn_empty_cells'")
+
 # The categories, in the order of the configuration.  A category may
 # have "sections": overrides of its settings for the students of a
 # section of the roster (another file, another number of drops, ...).
@@ -785,6 +827,7 @@ for name, spec in config["categories"].items():
     spec.setdefault("missing_item", "zero")
     spec.setdefault("missing_student", "zero")
     spec.setdefault("not_assigned", "ignore")
+    spec.setdefault("warn_empty_cells", warnEmptyCells)
     categories.append(name)
     specs = {None: spec}
     for section, override in (spec.get("sections") or {}).items():
@@ -802,6 +845,7 @@ for name, spec in config["categories"].items():
         if "file" not in sp:
             raise RuntimeError("Category %s needs a 'file'" % name)
         label = name if section is None else "%s [%s]" % (name, section)
+        TrueOrFalse(sp["warn_empty_cells"], "'warn_empty_cells' of " + label)
         tables[name][section] = (sp, ScoreTable(label, Path(sp["file"]), sp))
     if len(specs) > 1 and sectionColumn not in roster.fields:
         raise RuntimeError("Category %s has sections but the roster has no"
@@ -850,7 +894,16 @@ def ExamPoints(c):
 # The file for Brightspace has a grade item per category, named by its
 # title, and the items "Total" and "Letter".  Two columns with the same
 # name would be one item there, so every item needs its own name.
+#
+# Brightspace does not allow a grade above the maximum of its item,
+# which is 100 for "Total", and extra credit can take a total above
+# it.  With "brightspace_cap_total: true" such a total is written as
+# that maximum.  With "false", which is the default, it is written as
+# it is.  A configuration that asks for the file and does not have the
+# setting gets a warning in the printout.
 brightspace = config.get("brightspace")
+capTotal = TrueOrFalse(config.get("brightspace_cap_total", False),
+                       "'brightspace_cap_total'")
 def ItemName(c):
     return str(config["categories"][c]["title"]).strip()
 if brightspace:
@@ -1037,6 +1090,7 @@ for student in roster.student:
     sid = student["SID"]
     excl = exceptions.get(sid, list())
     scores, details, notes, missed = dict(), dict(), list(), list()
+    cells = {c: list() for c in categories}
     dropLowest = {c: int(SpecFor(c, student)[0]["drop_lowest"]) for c in categories}
     dropItems = {c: list() for c in categories}
     added = {c: list() for c in categories}
@@ -1056,7 +1110,8 @@ for student in roster.student:
         score, detail = CategoryScore(table, student, dropLowest[c],
                                       spec["missing_item"], dropItems[c],
                                       spec["not_assigned"], added[c],
-                                      spec["missing_student"])
+                                      spec["missing_student"],
+                                      spec["warn_empty_cells"], cells[c])
         if score is None:
             if spec["missing_student"] == "ignore":
                 notes.append("not in %s" % c)
@@ -1077,6 +1132,11 @@ for student in roster.student:
                                 missed[-1][0])
     for e in excl:
         for c, v in (e.get("set") or {}).items(): scores[c] = float(v)
+    # No warning about the cells of a category that does not count for
+    # the student, or whose score an exception sets by hand.
+    for c in categories:
+        if c in excluded or any(c in (e.get("set") or {}) for e in excl):
+            cells[c] = list()
     # The weights of this student: the weight of an excluded category
     # goes to the other categories, in proportion to their weights, or
     # to the categories listed in "redistribute"; or "redistribute" is
@@ -1124,7 +1184,8 @@ for student in roster.student:
                     "letterPlain": forcedLetter or LetterOf(total),
                     "notes": notes, "excluded": excluded, "missed": missed,
                     "forced": forcedLetter is not None,
-                    "letterRule": letterRule, "dropLowest": dropLowest})
+                    "letterRule": letterRule, "dropLowest": dropLowest,
+                    "cells": cells})
 
 # Every list of students in the printout is a table.  Its first row
 # names the columns, which always start with the last name, the first
@@ -1148,7 +1209,8 @@ def PrintTable(columns, rows, indent="   ", right=()):
         print((indent + "  ".join(cells)).rstrip())
 
 # Report what did not match: the roster students who are not in a file
-# and the rows of a file that belong to nobody on the roster.
+# and the rows of a file that belong to nobody on the roster.  Then the
+# warnings about the cells of the scores that hold no number.
 for c in categories:
     missing = [r["student"] for r in results
                if SpecFor(c, r["student"])[1].Lookup(r["student"]) is None]
@@ -1171,6 +1233,34 @@ for c in categories:
             PrintTable(STUDENT_COLUMNS,
                        [[last, first, sid, ""] for last, first, sid in unused],
                        indent="     ")
+    # The cells of the scores that hold no number, for the students of
+    # the roster and the categories that count for them.  An empty cell
+    # counts as 0, unless "missing_item" is "ignore": the cells that
+    # count as 0 are listed by student, with their items, unless
+    # "warn_empty_cells" is false.  A text in place of a number is
+    # treated as an empty cell; every such cell is listed, with what
+    # was done with it, and no setting leaves this list out.
+    empty = [(r, [name for kind, name, text, counted in r["cells"][c]
+                  if kind == "empty"]) for r in results]
+    empty = [(r, names) for r, names in empty if names]
+    if empty:
+        count = sum(len(names) for r, names in empty)
+        Warn('%s: %d empty cell%s counted as 0, for %d student%s (not'
+             ' listed with "warn_empty_cells: false"):' % (
+                 c, count, "" if count == 1 else "s",
+                 len(empty), "" if len(empty) == 1 else "s"))
+        PrintTable(STUDENT_COLUMNS + ["Empty Cells", "Items"],
+                   [StudentCells(r["student"]) + [len(names), ", ".join(names)]
+                    for r, names in empty], indent="     ", right=[4])
+    texts = [(r, name, text, counted) for r in results
+             for kind, name, text, counted in r["cells"][c] if kind == "text"]
+    if texts:
+        Warn("%s: %d cell%s with a text in place of a number:" % (
+            c, len(texts), "" if len(texts) == 1 else "s"))
+        PrintTable(STUDENT_COLUMNS + ["Item", "Text", "Counted As"],
+                   [StudentCells(r["student"])
+                    + [name, text, "0" if counted else "ignored"]
+                    for r, name, text, counted in texts], indent="     ")
 
 # The groups of students: everybody, then every section of the roster.
 def SectionLabel(section):
@@ -1379,17 +1469,31 @@ if letters and nearBound > 0:
                right=[4, 6, 8] if rounding else [4, 7])
 
 # The students whose total is above the maximum of the item "Total" of
-# the file for Brightspace, which extra credit allows.  That file gives
-# them the maximum, 100 when the regular weights add up to 100, and
-# they are listed here; the results file keeps their full total.
+# the file for Brightspace, which extra credit allows.  The maximum is
+# the sum of the regular weights, 100.  With "brightspace_cap_total:
+# true" that file gives them the maximum; otherwise it has their total
+# as it is.  They are listed here either way, and the results file
+# keeps their full total.  When the configuration does not have the
+# setting, the default false is used and a warning says so before the
+# list: Brightspace does not allow these grades, so leaving them as
+# they are should be a choice.
 def Cents(value):
     # A total as it is written, with two decimals.
     return float("%.2f" % value)
 if brightspace:
     totalMax = sum(weights[c] for c in regular)
     capped = [r for r in results if Cents(r["total"]) > totalMax]
-    print("STUDENTS WITH A TOTAL ABOVE %g, WRITTEN AS %g FOR BRIGHTSPACE: %d"
-          % (totalMax, totalMax, len(capped)))
+    if "brightspace_cap_total" not in config:
+        Warn('"brightspace_cap_total" is not in the configuration, so the'
+             ' default false is used: the file for Brightspace has the'
+             ' totals above %g as they are.  Brightspace does not allow a'
+             ' grade above %g, the maximum of the item "Total".  Write'
+             ' "brightspace_cap_total: true" to write these totals as %g,'
+             ' or "brightspace_cap_total: false" to keep them as they are'
+             ' without this warning' % (totalMax, totalMax, totalMax))
+    print("STUDENTS WITH A TOTAL ABOVE %g, %s FOR BRIGHTSPACE: %d" % (
+        totalMax, "WRITTEN AS %g" % totalMax if capTotal else "NOT CAPPED",
+        len(capped)))
     capped.sort(key=lambda r: -r["total"])
     PrintTable(LIST_COLUMNS, [ListCells(r) for r in capped], right=[4])
 
@@ -1467,10 +1571,11 @@ if output:
 # is entered there, and any other category in percent.  The cell of a
 # category that is excluded for the student is left empty, so that the
 # import leaves that grade alone.  The minus of a letter is written as
-# a hyphen ("A-"), to keep what is imported in plain characters.  A
-# total above the maximum of its item is written as that maximum, for
-# the students listed in the printout.  When the total is rounded this
-# file has the rounded total, which is the one of the letter.
+# a hyphen ("A-"), to keep what is imported in plain characters.  With
+# "brightspace_cap_total: true" a total above the maximum of its item
+# is written as that maximum, for the students listed in the printout.
+# When the total is rounded this file has the rounded total, which is
+# the one of the letter.
 if brightspace:
     def Number(value):
         # At most two decimals: 8, 97.1, 88.83.
@@ -1497,7 +1602,7 @@ if brightspace:
             row = [s["LASTNAME"], s["FIRSTNAME"], s["SID"]]
             row += [Grade(r, c) for c in categories]
             written = r["rounded"] if rounding else Cents(r["total"])
-            row += [Number(min(written, totalMax)),
+            row += [Number(min(written, totalMax) if capTotal else written),
                     r["letter"].replace("\u2212", "-"), "#"]
             writer.writerow(row)
     print("Brightspace file written to", Path(brightspace))

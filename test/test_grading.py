@@ -1723,6 +1723,7 @@ class TestCourseGrader(Workspace):
             f.write("roster: roster.csv\n"
                     "output: grades.csv\n"
                     "brightspace: brightspace.csv\n"
+                    "brightspace_cap_total: true\n"
                     "letter_grades: {A: 90, F: 0}\n"
                     "categories:\n"
                     "  homework:\n"
@@ -1740,6 +1741,93 @@ class TestCourseGrader(Workspace):
         self.assertEqual(float(rows[0][4]), float(grades[ANN]["Total"]))
         self.assertEqual(rows[0][5:], ["A", "#"])
         self.assertIn("WRITTEN AS 100 FOR BRIGHTSPACE: 0\n", out)
+
+    def test_brightspace_cap_total(self):
+        # Brightspace does not allow a grade above the maximum of its
+        # item.  With "brightspace_cap_total: true", as in the mock
+        # course, Ann's total of 101 is written as 100.  With "false"
+        # the file has her 101.  The printout names her either way.
+        path = self.File("course.yaml")
+        with open(path, encoding="utf-8") as f: text = f.read()
+        line = "brightspace_cap_total: true\n"
+        self.assertIn(line, text)
+        def Run(setting, check=True, base=text):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(base.replace(line, setting))
+            return self.Course("course.yaml", check=check)
+        listed = (r" FOR BRIGHTSPACE: 1\n\s+" + LISTED + r"\n"
+                  r"\s+Alpha\s+Ann\s+100000001\s+01\s+101\.00\s+A\n")
+        out = Run(line).stdout
+        raw, header, rows = self.Brightspace()
+        self.assertEqual([row[-3] for row in rows],
+                         ["100", "56", "77", "59", "80"])
+        self.assertRegex(out, r"STUDENTS WITH A TOTAL ABOVE 100, WRITTEN"
+                              r" AS 100" + listed)
+        self.assertNotIn("WARNING", out)
+        with open(self.File("grades.csv"), "rb") as f: results = f.read()
+        out = Run("brightspace_cap_total: false\n").stdout
+        uncapped, header, rows = self.Brightspace()
+        self.assertEqual(header[-3],
+                         "Total Points Grade <Numeric MaxPoints:100>")
+        self.assertEqual([row[-3] for row in rows],
+                         ["101", "56", "77", "59", "80"])
+        self.assertRegex(out, r"STUDENTS WITH A TOTAL ABOVE 100, NOT CAPPED"
+                              + listed)
+        self.assertNotIn("WRITTEN AS", out)
+        self.assertNotIn("WARNING", out)
+        # The results file does not depend on the setting.
+        with open(self.File("grades.csv"), "rb") as f:
+            self.assertEqual(f.read(), results)
+        # The default is false.  Without the line the file is the one
+        # of "false", and a warning before the list says that the
+        # option is missing and what to write.
+        out = Run("").stdout
+        self.assertEqual(self.Brightspace()[0], uncapped)
+        self.assertRegex(
+            out, r'WARNING: "brightspace_cap_total" is not in the'
+                 r' configuration, so the default false is used: the file'
+                 r' for Brightspace has the totals above 100 as they are\.'
+                 r'  Brightspace does not allow a grade above 100, the'
+                 r' maximum of the item "Total"\.  Write'
+                 r' "brightspace_cap_total: true" to write these totals as'
+                 r' 100, or "brightspace_cap_total: false" to keep them as'
+                 r' they are without this warning\n'
+                 r'STUDENTS WITH A TOTAL ABOVE 100, NOT CAPPED' + listed)
+        self.assertEqual(out.count("WARNING"), 1)
+        # A dry run warns too.  Without a file for Brightspace there
+        # is nothing to cap and no warning.
+        self.assertEqual(self.Course("-n", "course.yaml").stdout.count(
+            "WARNING"), 1)
+        out = Run("", base=text.replace("brightspace: brightspace.csv\n",
+                                        "")).stdout
+        self.assertNotIn("WARNING", out)
+        # The warning is about the missing line: it comes also when no
+        # total is above 100.
+        self.Points("", students=(("Able", 50, 0),), cap="")
+        out = self.Course("points.yaml").stdout
+        self.assertEqual(out.count("WARNING"), 1)
+        self.assertIn("ABOVE 100, NOT CAPPED FOR BRIGHTSPACE: 0\n", out)
+        # Without the cap the file has the rounded total as it is: 110
+        # for a total of 105 that is rounded to two significant
+        # digits, and 100 for 104.6.
+        self.Points("round_significant: 2\n",
+                    cap="brightspace_cap_total: false\n")
+        out = self.Course("points.yaml").stdout
+        raw, header, rows = self.Brightspace()
+        self.assertEqual([row[-3] for row in rows], [
+            "90", "89", "9.5", "100", "110", "100", "0", "10", "80", "0.05"])
+        self.assertIn("ABOVE 100, NOT CAPPED FOR BRIGHTSPACE: 2\n", out)
+        self.assertNotIn("WARNING", out)
+        # Anything but true or false stops the run before it writes.
+        os.remove(self.File("grades.csv"))
+        os.remove(self.File("brightspace.csv"))
+        for value, shown in (("100", "100"), ("never", "'never'")):
+            proc = Run("brightspace_cap_total: %s\n" % value, check=False)
+            self.assertNotEqual(proc.returncode, 0, value)
+            self.assertIn("'brightspace_cap_total' must be true or false,"
+                          " not " + shown, proc.stdout + proc.stderr)
+            self.assertFalse(os.path.exists(self.File("grades.csv")))
+            self.assertFalse(os.path.exists(self.File("brightspace.csv")))
 
     def test_dry_run_writes_nothing(self):
         out = self.Course("-n", "course.yaml").stdout
@@ -1814,7 +1902,8 @@ class TestCourseGrader(Workspace):
               ("Judd", 0.047, 0))
 
     def Points(self, settings, students=POINTS,
-               scale="{A: 90, B: 80, C: 70, D: 60, F: 0}"):
+               scale="{A: 90, B: 80, C: 70, D: 60, F: 0}",
+               cap="brightspace_cap_total: true\n"):
         with open(self.File("class.csv"), "w", newline="") as f:
             f.write("OrgDefinedId,Last Name,First Name\n" + "".join(
                 "2000000%02d,%s,Pat\n" % (i, name)
@@ -1826,7 +1915,7 @@ class TestCourseGrader(Workspace):
         with open(self.File("points.yaml"), "w") as f:
             f.write("roster: class.csv\n"
                     "output: grades.csv\n"
-                    "brightspace: brightspace.csv\n"
+                    "brightspace: brightspace.csv\n" + cap +
                     "excel: grades.xlsx\n"
                     + ("letter_grades: %s\n" % scale if scale else "")
                     + settings +
@@ -2084,6 +2173,7 @@ class TestCourseGrader(Workspace):
                            "roster: class.csv\n" + columns + section +
                            "output: grades.csv\n"
                            "brightspace: brightspace.csv\n"
+                           "brightspace_cap_total: true\n"
                            "letter_grades: {A: 90, B: 80, C: 70, D: 60, F: 0}\n"
                            "categories:\n"
                            "  quiz:\n"
@@ -2275,6 +2365,9 @@ class TestCourseGrader(Workspace):
                  r"\s+" + STUDENT + r"\n\s+Question\s+Kind\s+NA\s+NA\n")
         out = Run("")
         self.assertRegex(out, r"clickers\s+4 rows,")
+        # The "MC" of a row that belongs to nobody is not a score of a
+        # student, and gives no warning.
+        self.assertNotIn("WARNING", out)
         self.assertRegex(
             out, r"clickers: 2 rows of vevox\.csv match nobody on the roster:\n"
                  r"\s+" + STUDENT + r"\n\s+Points\s+Maximum\s+NA\s+NA\n"
@@ -2363,6 +2456,190 @@ class TestCourseGrader(Workspace):
                          ["100.00", "33.33", "80.00", "75.00", "100.00"])
         self.assertEqual(Run(top='not_assigned: ["EX"]\n'),
                          ["100.00", "33.33", "80.00", "50.00", "100.00"])
+
+    ###########################################################
+    # The warnings about the cells of the scores that hold no number.
+    EMPTY = (r'WARNING: %s: %d empty cells? counted as 0, for %d students?'
+             r' \(not listed with "warn_empty_cells: false"\):\n'
+             r'\s+' + STUDENT + r'\s+Empty Cells\s+Items\n')
+    TEXT = (r"WARNING: %s: %d cells? with a text in place of a number:\n"
+            r"\s+" + STUDENT + r"\s+Item\s+Text\s+Counted As\n")
+
+    def Homework(self, settings="", top="", run=True):
+        # A course with the homework only: its scores and its printout.
+        self.Configure("homework.yaml",
+                       "roster: roster.csv\n"
+                       "output: grades.csv\n" + top +
+                       "letter_grades: {A: 90, F: 0}\n"
+                       "categories:\n"
+                       "  homework:\n"
+                       "    weight: 100\n"
+                       "    file: homework-pearson.csv\n"
+                       "    match: name\n"
+                       "    columns: 'HW *'\n"
+                       "    max_row: 'Assigned Points:'\n" + settings +
+                       "aliases:\n"
+                       "  - {student: 100000002, name: \"Beta, Robert\"}\n")
+        if not run: return None
+        out = self.Course("homework.yaml").stdout
+        return self.Scores("homework"), out
+
+    def Replace(self, name, old, new):
+        # Change a cell of a file of the mock course.
+        path = self.File(name)
+        with open(path, newline="") as f: text = f.read()
+        self.assertIn(old, text)
+        with open(path, "w", newline="") as f: f.write(text.replace(old, new))
+
+    def test_empty_cells_give_a_warning(self):
+        # Eve left HW 3 empty.  It counts as 0 and the printout warns
+        # about it, with the student and the item.  Bob's 0 in HW 2 is
+        # a score and Dana's "--" an item that was not assigned:
+        # neither is reported.
+        eve = r"\s+Epsilon\s+Eve\s+100000005\s+02\s+1\s+HW 3\n"
+        scores, out = self.Homework()
+        self.assertEqual(scores,
+                         ["100.00", "33.33", "80.00", "75.00", "66.67"])
+        self.assertRegex(out, self.EMPTY % ("homework", 1, 1) + eve
+                         + r"SUMMARY\n")
+        self.assertEqual(out.count("WARNING"), 1)
+        # Bob has two more.  There is a row per student, with the
+        # number of the cells and their items in the order of the file.
+        self.Replace("homework-pearson.csv",
+                     "robert.beta@stonybrook.edu,5,0,10",
+                     "robert.beta@stonybrook.edu,,0,")
+        both = (self.EMPTY % ("homework", 3, 2)
+                + r"\s+Beta\s+Bob\s+100000002\s+01\s+2\s+HW 1, HW 3\n" + eve)
+        scores, out = self.Homework()
+        self.assertEqual(scores,
+                         ["100.00", "0.00", "80.00", "75.00", "66.67"])
+        self.assertRegex(out, both)
+        self.assertEqual(out.count("WARNING"), 1)
+        # "warn_empty_cells: false" leaves the warning out, in the
+        # category or at the top level for all the categories.  The
+        # scores are the same.
+        for settings, top in (("    warn_empty_cells: false\n", ""),
+                              ("", "warn_empty_cells: false\n")):
+            quiet, out = self.Homework(settings, top)
+            self.assertEqual(quiet, scores)
+            self.assertNotIn("WARNING", out)
+            self.assertNotIn("Empty Cells", out)
+        # The setting of a category goes before the top level, and a
+        # section can have its own: without section 1, which Ann and
+        # Bob are in, only Eve is listed.
+        quiet, out = self.Homework("    warn_empty_cells: true\n",
+                                   "warn_empty_cells: false\n")
+        self.assertRegex(out, both)
+        quiet, out = self.Homework(
+            "    sections:\n      1: {warn_empty_cells: false}\n")
+        self.assertEqual(quiet, scores)
+        self.assertRegex(out, self.EMPTY % ("homework", 1, 1) + eve)
+        self.assertNotIn("HW 1, HW 3", out)
+        # With "missing_item: ignore" an empty cell does not count as
+        # 0, so there is nothing to warn about.
+        ignored, out = self.Homework("    missing_item: ignore\n")
+        self.assertEqual(ignored,
+                         ["100.00", "0.00", "80.00", "75.00", "100.00"])
+        self.assertNotIn("WARNING", out)
+        # An empty cell that is dropped as the lowest score was given
+        # a 0 first, and is reported.
+        dropped, out = self.Homework("    drop_lowest: 1\n")
+        self.assertEqual(dropped[4], "100.00")
+        self.assertRegex(out, both)
+        # Anything but true or false stops the run.
+        os.remove(self.File("grades.csv"))
+        self.Homework("    warn_empty_cells: never\n", run=False)
+        self.Stops("homework.yaml", "'warn_empty_cells' of homework must be"
+                                    " true or false, not 'never'")
+        self.Homework("    sections:\n      1: {warn_empty_cells: 2}\n",
+                      run=False)
+        self.Stops("homework.yaml", "'warn_empty_cells' of homework [1] must"
+                                    " be true or false, not 2")
+        self.Homework(top="warn_empty_cells: 0\n", run=False)
+        self.Stops("homework.yaml",
+                   "'warn_empty_cells' must be true or false, not 0")
+
+    def test_cells_that_do_not_count_give_no_warning(self):
+        # The mock course has an empty cell, Eve's HW 3, which her
+        # exception leaves out: there is no warning.  Nor is there one
+        # for the midterm, which is excluded for Bob, and for the lab
+        # of Dana, whose score an exception sets by hand, whether the
+        # cell is empty or holds a text.
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertNotIn("WARNING", out)
+        self.Replace("midterm-results.csv", "100000002,1,0,0,0,1",
+                     "100000002,1,0,0,0,")
+        self.Replace("lab.csv", "Delta,Dana,80,2", "Delta,Dana,INC,2")
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertNotIn("WARNING", out)
+        # The lab counts for Ann.  Her empty cell is reported, and it
+        # is the only one: the empty cells of Carl and Eve in the
+        # column of the missed labs mean no missed lab.
+        self.Replace("lab.csv", "Alpha,Ann,90,1", "Alpha,Ann,,1")
+        out = self.Course("-n", "course.yaml").stdout
+        self.assertRegex(out, self.EMPTY % ("lab", 1, 1)
+                         + r"\s+Alpha\s+Ann\s+100000001\s+01\s+1\s+Lab\n")
+        self.assertEqual(out.count("WARNING"), 1)
+
+    def test_text_in_place_of_a_score(self):
+        # "EX" in place of Eve's empty HW 3.  A text is treated as an
+        # empty cell, so it counts as 0, and the printout warns about
+        # it with the student, the item and the text.
+        self.Replace("homework-pearson.csv",
+                     "eve.epsilon@stonybrook.edu,10,10,",
+                     "eve.epsilon@stonybrook.edu,10,10,EX")
+        eve = r"\s+Epsilon\s+Eve\s+100000005\s+02\s+HW 3\s+EX\s+%s\n"
+        scores, out = self.Homework()
+        self.assertEqual(scores,
+                         ["100.00", "33.33", "80.00", "75.00", "66.67"])
+        self.assertRegex(out, self.TEXT % ("homework", 1) + eve % "0"
+                         + r"SUMMARY\n")
+        self.assertEqual(out.count("WARNING"), 1)
+        # No setting leaves this warning out.
+        for settings, top in (("    warn_empty_cells: false\n", ""),
+                              ("", "warn_empty_cells: false\n")):
+            quiet, out = self.Homework(settings, top)
+            self.assertEqual(quiet, scores)
+            self.assertRegex(out, self.TEXT % ("homework", 1) + eve % "0")
+        # With "missing_item: ignore" the cell does not count, which
+        # the warning says.
+        ignored, out = self.Homework("    missing_item: ignore\n")
+        self.assertEqual(ignored[4], "100.00")
+        self.assertRegex(out, self.TEXT % ("homework", 1) + eve % "ignored")
+        # A text that "not_assigned" lists at the top level marks an
+        # item that was not assigned, and is not reported.  Without
+        # "--" in that list Dana's "--" is a text like any other.
+        listed, out = self.Homework(top='not_assigned: ["--", "EX"]\n')
+        self.assertEqual(listed[4], "100.00")
+        self.assertNotIn("WARNING", out)
+        listed, out = self.Homework(top='not_assigned: ["EX"]\n')
+        self.assertEqual(listed[3], "50.00")
+        self.assertRegex(out, self.TEXT % ("homework", 1)
+                         + r"\s+Delta\s+Dana\s+100000004\s+02\s+HW 2\s+--"
+                         r"\s+0\n")
+        # What is not a finite number is a text too, and never a
+        # score: "NAN", "inf", "N/A", "-".  A percent sign is fine.
+        # An empty cell and a text of the same category have a
+        # warning each.
+        self.Replace("homework-pearson.csv",
+                     "ann.alpha@stonybrook.edu,10,10,20",
+                     "ann.alpha@stonybrook.edu,NAN,inf,20%")
+        self.Replace("homework-pearson.csv",
+                     "robert.beta@stonybrook.edu,5,0,10",
+                     "robert.beta@stonybrook.edu,N/A,-,")
+        scores, out = self.Homework()
+        self.assertEqual(scores,
+                         ["33.33", "0.00", "80.00", "75.00", "66.67"])
+        self.assertRegex(
+            out, self.EMPTY % ("homework", 1, 1)
+            + r"\s+Beta\s+Bob\s+100000002\s+01\s+1\s+HW 3\n"
+            + self.TEXT % ("homework", 5)
+            + r"\s+Alpha\s+Ann\s+100000001\s+01\s+HW 1\s+NAN\s+0\n"
+              r"\s+Alpha\s+Ann\s+100000001\s+01\s+HW 2\s+inf\s+0\n"
+              r"\s+Beta\s+Bob\s+100000002\s+01\s+HW 1\s+N/A\s+0\n"
+              r"\s+Beta\s+Bob\s+100000002\s+01\s+HW 2\s+-\s+0\n"
+            + eve % "0" + r"SUMMARY\n")
+        self.assertEqual(out.count("WARNING"), 2)
 
     def test_alias_with_several_names(self):
         # Bob is "Robert" in the homework and "Rob" in the quiz: one
