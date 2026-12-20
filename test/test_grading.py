@@ -2123,7 +2123,7 @@ class TestCourseGrader(Workspace):
             "Lab Points Grade <Numeric MaxPoints:100>",
             "Bonus Points Grade <Numeric MaxPoints:100>",
             "Total Points Grade <Numeric MaxPoints:100>",
-            "Letter Text Grade", "End-of-Line Indicator"])
+            "Grade Text Grade <Text>", "End-of-Line Indicator"])
         self.assertEqual(rows, [
             ["Alpha", "Ann", ANN, "4", "100", "90", "100", "100", "A", "#"],
             ["Beta", "Bob", BOB, "", "50", "60", "0", "56", "F", "#"],
@@ -2178,6 +2178,13 @@ class TestCourseGrader(Workspace):
         proc = self.Course("course.yaml", check=False)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("2 grade items named 'Total'", proc.stdout + proc.stderr)
+        self.assertFalse(os.path.exists(self.File("grades.csv")))
+        self.assertFalse(os.path.exists(self.File("brightspace.csv")))
+        # The same for a category titled "Grade", the item of the letter.
+        Configure("title: Bonus", "title: Grade")
+        proc = self.Course("course.yaml", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("2 grade items named 'Grade'", proc.stdout + proc.stderr)
         self.assertFalse(os.path.exists(self.File("grades.csv")))
         self.assertFalse(os.path.exists(self.File("brightspace.csv")))
         # Without "brightspace" only the results are written, and the

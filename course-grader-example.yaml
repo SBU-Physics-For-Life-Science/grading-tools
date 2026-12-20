@@ -56,11 +56,11 @@ scatter: [[homework, final], [clickers, final], [midterm1, final]]
 #   Last Name, First Name, OrgDefinedId, a column per grade item,
 #   End-of-Line Indicator with "#" on every row
 # The grade items are the categories under their "title", then "Total"
-# and "Letter".  Their columns are named
+# and "Grade", the letter.  Their columns are named
 #   Midterm 1 Points Grade <Numeric MaxPoints:12>   an exam, in points
 #   Homework Points Grade <Numeric MaxPoints:100>   the others, in percent
 #   Total Points Grade <Numeric MaxPoints:100>
-#   Letter Text Grade                               A, A-, B+, ...
+#   Grade Text Grade <Text>                         A, A-, B+, ...
 # The cell of a category excluded for a student is empty.  "Total" is
 # the rounded total when the total is rounded.  An item with the same
 # name in Brightspace receives the grades, and the import can create

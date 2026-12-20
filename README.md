@@ -348,10 +348,10 @@ that the gradebook of Brightspace imports, the one of the files it
 exports: `Last Name`, `First Name`, `OrgDefinedId`, a column per grade
 item and `End-of-Line Indicator` with `#` on every row.  The grade
 items are the categories under their `title`, then `Total` and
-`Letter`:
+`Grade`, the letter:
 
 ```
-Last Name,First Name,OrgDefinedId,Midterm Points Grade <Numeric MaxPoints:12>,Homework Points Grade <Numeric MaxPoints:100>,Total Points Grade <Numeric MaxPoints:100>,Letter Text Grade,End-of-Line Indicator
+Last Name,First Name,OrgDefinedId,Midterm Points Grade <Numeric MaxPoints:12>,Homework Points Grade <Numeric MaxPoints:100>,Total Points Grade <Numeric MaxPoints:100>,Grade Text Grade <Text>,End-of-Line Indicator
 Doe,Jane,100000001,9,88.83,84,A-,#
 ```
 

@@ -892,8 +892,9 @@ def ExamPoints(c):
     return int(maximum)
 
 # The file for Brightspace has a grade item per category, named by its
-# title, and the items "Total" and "Letter".  Two columns with the same
-# name would be one item there, so every item needs its own name.
+# title, and the items "Total" and "Grade", the letter.  Two columns
+# with the same name would be one item there, so every item needs its
+# own name.
 #
 # Brightspace does not allow a grade above the maximum of its item,
 # which is 100 for "Total", and extra credit can take a total above
@@ -907,13 +908,13 @@ capTotal = TrueOrFalse(config.get("brightspace_cap_total", False),
 def ItemName(c):
     return str(config["categories"][c]["title"]).strip()
 if brightspace:
-    items = [ItemName(c) for c in categories] + ["Total", "Letter"]
+    items = [ItemName(c) for c in categories] + ["Total", "Grade"]
     for name in items:
         if items.count(name) > 1:
             raise RuntimeError(
                 "The file for Brightspace would have %d grade items named"
                 " '%s': give every category its own 'title' ('Total' and"
-                " 'Letter' are the items of the total and of the letter)"
+                " 'Grade' are the items of the total and of the letter)"
                 % (items.count(name), name))
 
 # The workbook of "excel" is an .xlsx file: a spreadsheet program does
@@ -1804,7 +1805,7 @@ if output:
 # After the names and the id there is a column per grade item and, at
 # the end, a column with "#" on every row.  A column is named by its
 # item, followed by "Points Grade <Numeric MaxPoints:12>" for a number
-# and by "Text Grade" for a text.  An exam is given in points, as it
+# and by "Text Grade <Text>" for a text.  An exam is given in points, as it
 # is entered there, and any other category in percent.  The cell of a
 # category that is excluded for the student is left empty, so that the
 # import leaves that grade alone.  The minus of a letter is written as
@@ -1830,7 +1831,7 @@ if brightspace:
         header.append("%s Points Grade <Numeric MaxPoints:%d>"
                       % (ItemName(c), examPoints[c] or 100))
     header += ["Total Points Grade <Numeric MaxPoints:%g>" % totalMax,
-               "Letter Text Grade", "End-of-Line Indicator"]
+               "Grade Text Grade <Text>", "End-of-Line Indicator"]
     with io.open(Path(brightspace), "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(header)
