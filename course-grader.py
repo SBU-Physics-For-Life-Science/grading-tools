@@ -1036,6 +1036,100 @@ for c in categories:
                 " 'letter_grades' (%s)" % (c, table.missedLetter, ", ".join(
                     str(l) for l, b in letters)))
 
+# The passing requirements: the parts of the course, such as the
+# lecture and the lab, that a student must pass each on its own.
+# "passing_requirements" names every part with its regular categories,
+# the minimum that a student needs over them, in percent, and the
+# letter of a student who is below it:
+#   passing_requirements:
+#     lecture: {categories: [midterm, final, homework], minimum: 45,
+#               letter: F}
+#     lab: {categories: [lab], minimum: 45, letter: F}
+# The percent of a part is the sum of score times weight over its
+# categories divided by the sum of these weights, with the weights of
+# the student.  "extra_credit" lists the extra-credit categories that
+# count for the part as well: their score times weight is added and
+# the divisor stays the same.  The percent is compared with the
+# minimum as it is, without rounding.
+#
+# "enforce_passing_requirements" switches the rule on and off.  With
+# true a student who is below the minimum of a part gets its letter,
+# unless the letter of the student is as low already or comes from an
+# exception.  With false, which is the default, no letter changes.
+# Either way the printout lists the students below every minimum, with
+# the letter that the rule gives or would give them.  Each part is kept
+# as (name, categories, extra credit, minimum, letter).
+passing = list()
+requirements = config.get("passing_requirements") or dict()
+if not isinstance(requirements, dict):
+    raise RuntimeError(
+        "'passing_requirements' must name the parts of the course, as"
+        " {lab: {categories: [lab], minimum: 45, letter: F}}")
+if requirements and not letters:
+    raise RuntimeError("'passing_requirements' give a letter, which needs"
+                       " 'letter_grades'")
+counted = dict()
+for part, rule in requirements.items():
+    what = "The passing requirement '%s'" % part
+    if not isinstance(rule, dict):
+        raise RuntimeError("%s needs 'categories', 'minimum' and 'letter'"
+                           % what)
+    for key in rule:
+        if key not in ("categories", "extra_credit", "minimum", "letter"):
+            raise RuntimeError("Unknown key '%s' in the passing requirement"
+                               " '%s'" % (key, part))
+    chosen = dict()
+    for key, kind, known in (("categories", "a regular category", regular),
+                             ("extra_credit", "an extra-credit category",
+                              bonus)):
+        names = rule.get(key) or list()
+        if isinstance(names, str): names = [names]
+        if not isinstance(names, list):
+            raise RuntimeError("%s needs a list for '%s'" % (what, key))
+        for c in names:
+            if c not in known:
+                raise RuntimeError("%s has '%s' in '%s', which is not %s"
+                                   % (what, c, key, kind))
+            if c in counted:
+                raise RuntimeError(
+                    "%s has '%s', which counts for '%s' already"
+                    % (what, c, counted[c]))
+            counted[c] = part
+        chosen[key] = list(names)
+    if not chosen["categories"]:
+        raise RuntimeError("%s needs 'categories', the regular categories"
+                           " of the part" % what)
+    minimum = rule.get("minimum")
+    if isinstance(minimum, bool) or not isinstance(minimum, (int, float)) \
+            or not 0 < minimum <= 100:
+        raise RuntimeError("%s needs 'minimum', the percent to pass the"
+                           " part, a number above 0 and up to 100, not %r"
+                           % (what, minimum))
+    partLetter = str(rule.get("letter", "")).strip()
+    if partLetter not in [str(l) for l, b in letters]:
+        raise RuntimeError(
+            "%s needs 'letter', a letter of 'letter_grades' (%s), not '%s'"
+            % (what, ", ".join(str(l) for l, b in letters), partLetter))
+    passing.append((str(part), chosen["categories"], chosen["extra_credit"],
+                    float(minimum), partLetter))
+enforce = TrueOrFalse(config.get("enforce_passing_requirements", False),
+                      "'enforce_passing_requirements'")
+if enforce and not passing:
+    raise RuntimeError("'enforce_passing_requirements' is true, but the"
+                       " configuration has no 'passing_requirements' to"
+                       " enforce")
+def Bound(letter):
+    # The lower bound of a letter of the scale.
+    return [float(b) for l, b in letters if str(l) == str(letter)][0]
+def PartPercent(percent, minimum):
+    # The percent of a part as it is written: with two decimals, or
+    # with more when it is below the minimum and two would hide that.
+    below = percent < minimum - 1e-9
+    for decimals in (2, 4, 8):
+        text = "%.*f" % (decimals, percent)
+        if not below or float(text) < minimum: break
+    return text
+
 def RoundHalfUp(x, digits):
     # Like a spreadsheet's ROUND: 84.5 becomes 85 (Python's round gives
     # 84).  Negative digits round to the tens, the hundreds, ...
@@ -1166,14 +1260,44 @@ for student in roster.student:
         for c in targets: w[c] += moved*w[c]/base
     total = sum(w[c]*scores[c]/100.0 for c in categories)
     totalNoBonus = sum(w[c]*scores[c]/100.0 for c in regular)
+    # The percent of every part of "passing_requirements", with the
+    # weights of the student, and the parts where it is below the
+    # minimum.  A part has no percent when none of its categories
+    # counts for the student, as a lab that is excluded.  A percent
+    # that reaches the minimum but for the last decimals of the
+    # arithmetic is not below it.
+    parts, failed = dict(), list()
+    for part, cats, credit, minimum, partLetter in passing:
+        weight = sum(w[c] for c in cats)
+        if weight <= 0: continue
+        parts[part] = sum(w[c]*scores[c] for c in cats + credit)/weight
+        if parts[part] < minimum - 1e-9:
+            failed.append((part, parts[part], minimum, partLetter))
     # A letter forced by an exception goes before the letter of
     # "missed_letter", which goes before the letter of the total.
     letterRule = None
+    exceptionLetter = forcedLetter
     if forcedLetter is None and missedLetter is not None:
         forcedLetter = missedLetter[0]
         notes.append(missedLetter[1])
         letterRule = missedLetter[2]
     letter = forcedLetter or LetterGrade(total)
+    # The passing requirements give the letter of a part to a student
+    # who is below its minimum, unless a letter comes from an exception
+    # or is as low already.  "unruled" is the letter without the
+    # requirements and "ruled" the one with them: the student has the
+    # second when "enforce_passing_requirements" is true, and the lists
+    # of the printout give both.
+    unruled = ruled = letter
+    if exceptionLetter is None:
+        for part, percent, minimum, partLetter in failed:
+            if Bound(partLetter) < Bound(ruled): ruled = partLetter
+    if enforce and ruled != unruled:
+        for part, percent, minimum, partLetter in failed:
+            notes.append("%s %s%% below %g%%: letter %s" % (
+                part, PartPercent(percent, minimum), minimum, partLetter))
+        letter = forcedLetter = ruled
+        letterRule = None
     # What the rounding changes: the rounded total, and the letter that
     # the student would have without the rounding.  A forced letter is
     # the same with and without it.
@@ -1185,7 +1309,8 @@ for student in roster.student:
                     "notes": notes, "excluded": excluded, "missed": missed,
                     "forced": forcedLetter is not None,
                     "letterRule": letterRule, "dropLowest": dropLowest,
-                    "cells": cells})
+                    "cells": cells, "parts": parts, "failed": failed,
+                    "unruled": unruled, "ruled": ruled})
 
 # Every list of students in the printout is a table.  Its first row
 # names the columns, which always start with the last name, the first
@@ -1373,6 +1498,41 @@ for (column, minimum, letter), rows in missedLists.items():
                 for count, r in sorted(rows, key=lambda x: -x[1]["total"])],
                right=[4, 6])
 
+# The students who are below the minimum of a part of
+# "passing_requirements", a list for every part.  A row gives the
+# percent of the student in the part and two letters.  When the rule is
+# enforced these are the letter of the student and the one without the
+# rule; when it is not, the letter of the student and the one that the
+# rule would give.  The title counts the students whose letter the rule
+# changes, or would change.  A student with an exception is listed too,
+# and pointed out: a letter from an exception stays.  A configuration
+# with requirements that does not say whether they are enforced gets a
+# warning first, and they are not.
+if passing and "enforce_passing_requirements" not in config:
+    Warn('"enforce_passing_requirements" is not in the configuration, so the'
+         ' default false is used: the passing requirements change no letter,'
+         ' and the students below a minimum are only listed.  Write'
+         ' "enforce_passing_requirements: true" to give these students the'
+         ' letter of the requirement, or "enforce_passing_requirements:'
+         ' false" to leave the letters as they are without this warning')
+for part, cats, credit, minimum, partLetter in passing:
+    rows = [r for r in results if part in [f[0] for f in r["failed"]]]
+    rows.sort(key=lambda r: -r["total"])
+    changed = sum(1 for r in rows if r["ruled"] != r["unruled"])
+    print("STUDENTS BELOW %g%% IN %s: %d, %s: %d" % (
+        minimum, part.upper(), len(rows),
+        "THE RULE CHANGED THE LETTER OF" if enforce
+        else "RULE NOT ENFORCED, IT WOULD CHANGE THE LETTER OF", changed))
+    PrintTable(LIST_COLUMNS + [
+        part[:1].upper() + part[1:] + " %",
+        "Letter Without The Rule" if enforce else "Letter With The Rule",
+        "Exception"],
+               [ListCells(r) + [
+                   PartPercent(r["parts"][part], minimum),
+                   r["unruled"] if enforce else r["ruled"],
+                   "yes" if r["student"]["SID"] in exceptions else "no"]
+                for r in rows], right=[4, 6])
+
 # The students with a letter that is not on the scale of
 # "letter_grades", such as the I of an incomplete.  Only an exception
 # gives such a letter, with "letter".  There is a list for every one
@@ -1517,6 +1677,13 @@ for who in options.students:
                                   % (column, v, m))
             else: print("      %-40s %7.2f / %-5g = %6.2f%%%s" % (
                 column, v, m, p, "  dropped" if dropped else ""))
+    for part, cats, credit, minimum, partLetter in passing:
+        if part not in r["parts"]: continue
+        print("   passing requirement %s: %s%% over %s%s, minimum %g%%%s" % (
+            part, PartPercent(r["parts"][part], minimum), ", ".join(cats),
+            " with the extra credit of " + ", ".join(credit) if credit
+            else "", minimum,
+            "  (below)" if part in [f[0] for f in r["failed"]] else ""))
     print("   total %.2f (without extra credit %.2f)  letter %s"
           % (r["total"], r["totalNoBonus"], r["letter"]))
     if rounding:
@@ -1644,9 +1811,9 @@ if droppedScores:
 # The first sheet, "Total", has a row per student: the score of every
 # category, the weights used for the student, the total as the sum of
 # their products, its letter looked up on the scale of the sheet
-# "Scale", and the letter that an exception or "missed_letter" gives
-# instead.  Next to the total and to the letter are those of this
-# script, and how they compare.
+# "Scale", and the letter that an exception, "missed_letter" or the
+# passing requirements give instead.  Next to the total and to the
+# letter are those of this script, and how they compare.
 #
 # Then comes a sheet per category, again with a row per student: the
 # scores as the file has them, each of them as a percent of its

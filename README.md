@@ -174,6 +174,73 @@ as the script has them.  The file for Brightspace has the rounded
 total.  The printout lists the students whose letter the rounding
 changes.
 
+`passing_requirements` is for a course that a student must pass in
+parts, such as the lecture and the lab, each on its own.  It names
+every part with its regular categories, the percent that a student
+needs in the part and the letter of a student who is below that
+minimum.  `enforce_passing_requirements` says whether the rule is
+used:
+
+```
+passing_requirements:
+  lecture:
+    categories: [midterm1, midterm2, final, homework, clickers]
+    extra_credit: [prelecture]
+    minimum: 45
+    letter: F
+  lab:
+    categories: [lab]
+    minimum: 45
+    letter: F
+enforce_passing_requirements: true
+```
+
+The percent of a part is the sum of score × weight over its
+categories divided by the sum of these weights, so a student with
+every point of the part has 100.  The extra-credit categories listed
+under `extra_credit` add their score × weight and the divisor stays
+the same.  Leave `extra_credit` out for extra credit that counts for
+the total only.  The weights are those of the student: a category
+that is excluded for the student does not count, and a part with no
+category left has no requirement for that student.  The percent is
+compared with the minimum as it is, without rounding.  `letter` must
+be a letter of `letter_grades`, and a category counts for one part at
+most.  The minimum is a choice of the course.  The breakdown of `-s`
+gives the percent of the student in every part.
+
+With `enforce_passing_requirements: true` a student who is below the
+minimum of a part gets its letter, and the results file has a note
+such as `lecture 40.80% below 45%: letter F`.  With
+`enforce_passing_requirements: false` no letter changes.  Either way
+the printout lists the students below the minimum of each part, with
+their percent in the part:
+
+```
+STUDENTS BELOW 45% IN LECTURE: 2, THE RULE CHANGED THE LETTER OF: 1
+   Last Name  First Name  ID         Section  Total  Letter  Lecture %  Letter Without The Rule  Exception
+   Gray       Guy         100000008  01       55.60  F           40.80  C                        no
+   Low        Lee         100000005  69       24.25  I           22.33  I                        yes
+```
+
+With `false` the title reads `RULE NOT ENFORCED, IT WOULD CHANGE THE
+LETTER OF: 1` and the last letter is the one that the rule would
+give, so the lists show what the rule would do before it is used.
+
+The default is `false`.  A configuration that has
+`passing_requirements` and no `enforce_passing_requirements` line
+changes no letter and gets this warning in the printout, above the
+lists:
+
+```
+WARNING: "enforce_passing_requirements" is not in the configuration, so the default false is used: the passing requirements change no letter, and the students below a minimum are only listed.  Write "enforce_passing_requirements: true" to give these students the letter of the requirement, or "enforce_passing_requirements: false" to leave the letters as they are without this warning
+```
+
+Write the line, with `true` or `false`, to make the choice and to
+have no warning.  The letter of an exception goes first.  The rule
+does not change a letter that is as low already, such as the F of
+`missed_letter` or of the total, and a student below the minimum of
+several parts gets the lowest of their letters.
+
 Every list of students in the printout is a table.  Its first row
 names the columns, which always start with `Last Name`, `First Name`,
 `ID` and `Section`.  What is not known is written `NA`: the id of a
@@ -201,10 +268,10 @@ itself from the scores.  No Python module is needed to write it.
   every category, the weights used for the student, and the total as
   the sum of the scores times their weights.  The letter is looked up
   on the scale of the sheet `Scale` for the rounded total, unless an
-  exception or `missed_letter` forces one, which `Forced Letter`
-  holds.  When the total is rounded, `Letter Without Rounding` is the
-  letter of the total as it is.  A weight that is not the one of the
-  configuration is yellow.
+  exception, `missed_letter` or the passing requirements force one,
+  which `Forced Letter` holds.  When the total is rounded, `Letter
+  Without Rounding` is the letter of the total as it is.  A weight
+  that is not the one of the configuration is yellow.
 - Then comes a sheet per category, with a row per student: the scores
   as the file has them, each as a percent of its maximum, and the
   score of the category as the mean of the percents without the lowest
@@ -335,6 +402,14 @@ and the letter:
   give, and the results file has a note such as `4 Missed Labs: letter
   F`.  A letter forced by an exception goes first, so the title of the
   list also counts how many got the F;
+- with `passing_requirements`, the students who are below the minimum
+  of a part, with a list for every part.  A row gives the percent of
+  the student in the part and two letters.  When the rule is enforced
+  these are the letter of the student and the letter without the
+  rule.  When it is not, they are the letter of the student and the
+  letter that the rule would give.  The title counts the students
+  whose letter the rule changes, or would change.  A student with an
+  exception is listed too, and marked;
 - the students with a letter that is not on the scale of
   `letter_grades`, such as the I of an incomplete, which only an
   exception gives with `letter`.  There is a list for every such

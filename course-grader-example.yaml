@@ -138,6 +138,58 @@ letter_grades: {A: 90, "A−": 82.5, B+: 75, B: 70, "B−": 65, C+: 60, C: 55, "
 round_digits: 0
 # round_significant: 2             # in place of round_digits
 
+# "passing_requirements" names the parts of the course that a student
+# must pass each on its own, for a course that a student fails by
+# failing the lecture or the lab whatever the total.  For each part:
+#   categories    the regular categories of the part
+#   extra_credit  the extra-credit categories that count for the part
+#                 too.  Leave it out for extra credit that counts for
+#                 the total only
+#   minimum       the percent that a student needs in the part
+#   letter        the letter of a student who is below the minimum,
+#                 which must be a letter of "letter_grades"
+# The percent of a part is the sum of score times weight over its
+# categories divided by the sum of these weights, so a student with
+# every point of the part has 100.  A listed extra credit adds its
+# score times weight and the divisor stays the same.  The weights are
+# those of the student: a category that is excluded for the student
+# does not count, and a part with no category left has no requirement
+# for that student.  The percent is compared with the minimum as it
+# is, without rounding.  A category counts for one part at most.  The
+# minimum is a choice of the course: the 45 of this example is the
+# bound of the D of the scale above.
+passing_requirements:
+  lecture:
+    categories: [midterm1, midterm2, final, homework, clickers]
+    extra_credit: [prelecture]
+    minimum: 45
+    letter: F
+  lab:
+    categories: [lab]
+    minimum: 45
+    letter: F
+
+# "enforce_passing_requirements" switches this rule on and off:
+#   enforce_passing_requirements: true    a student who is below the
+#                                         minimum of a part gets its
+#                                         letter
+#   enforce_passing_requirements: false   no letter changes
+# Either way the printout lists the students below the minimum of
+# each part, with their percent in the part and their letter with and
+# without the rule.  With false the lists show what the rule would do
+# before it is used.  The default is false.  Without the line no
+# letter changes, and the printout gives a warning that names this
+# option.  Write the line, with true or false, to make the choice and
+# to have no warning.
+#
+# When the rule changes a letter the results file has a note such as
+# "lecture 40.80% below 45%: letter F".  The letter of an exception
+# goes first.  The rule does not change a letter that is as low
+# already, such as the F of "missed_letter" or of the total, and a
+# student below the minimum of several parts gets the lowest of their
+# letters.
+enforce_passing_requirements: true
+
 # The categories.  For each one:
 #   weight        in percent of the total; the regular weights should
 #                 add up to 100

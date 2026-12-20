@@ -1190,6 +1190,481 @@ class TestCourseGrader(Workspace):
         self.Course("course.yaml")
         self.assertTrue(os.path.exists(self.File("grades.csv")))
 
+    # The passing requirements of these tests.  The lecture is the
+    # midterm with the homework and needs 80%, the lab needs 88%.  In
+    # percent of the part, from the scores of the mock course:
+    #           lecture    lab    letter without the requirements
+    #   Ann     100        90     A
+    #   Bob      50        60     F, his midterm is excluded
+    #   Carl     77.5      70     I, forced by an exception
+    #   Dana     37.5      92     F
+    #   Eve      75        86.25  B
+    PASSING = ("passing_requirements:\n"
+               "  lecture:\n"
+               "    categories: [midterm, homework]\n"
+               "    minimum: 80\n"
+               "    letter: F\n"
+               "  lab:\n"
+               "    categories: [lab]\n"
+               "    minimum: 88\n"
+               "    letter: F\n")
+    ENFORCED = "enforce_passing_requirements: true\n"
+    LISTED_ONLY = "enforce_passing_requirements: false\n"
+
+    def Passing(self, lines, edit=None):
+        # Writes the mock course with these lines at its end: the
+        # passing requirements and the line that switches them.
+        with open(os.path.join(DATA, "course.yaml"), encoding="utf-8") as f:
+            text = f.read()
+        if edit is not None: text = edit(text)
+        with open(self.File("course.yaml"), "w", encoding="utf-8") as f:
+            f.write(text + "\n" + lines)
+
+    def Letters(self):
+        fields, grades = self.Grades()
+        return [grades[s]["Letter"] for s in (ANN, BOB, CARL, DANA, EVE)]
+
+    def Outputs(self):
+        # The results file and the file for Brightspace as they are,
+        # and the cells of the workbook.
+        files = list()
+        for name in ("grades.csv", "brightspace.csv"):
+            with open(self.File(name), "rb") as f: files.append(f.read())
+        return files + [ReadWorkbook(self.File("grades.xlsx"))[0]]
+
+    def test_passing_requirements_listed_only(self):
+        # Without passing requirements the printout has nothing about
+        # them.
+        out = self.Course("course.yaml").stdout
+        self.assertNotIn("STUDENTS BELOW", out)
+        self.assertNotIn("passing_requirements", out)
+        before = self.Outputs()
+        # With "enforce_passing_requirements: false" the requirements
+        # change no file.  The printout lists the students below the
+        # minimum of each part, by total, with the letter that the
+        # rule would give: only Eve's B would change.  Carl's I comes
+        # from an exception and stays, Bob and Dana have an F already.
+        self.Passing(self.PASSING + self.LISTED_ONLY)
+        out = self.Course("course.yaml").stdout
+        self.assertEqual(self.Outputs(), before)
+        self.assertNotIn("WARNING", out)
+        lists = (
+            r"STUDENTS BELOW 80% IN LECTURE: 4, RULE NOT ENFORCED, IT WOULD"
+            r" CHANGE THE LETTER OF: 1\n"
+            r"\s+" + LISTED + r"\s+Lecture %\s+Letter With The Rule"
+            r"\s+Exception\n"
+            r"\s+Epsilon\s+Eve\s+100000005\s+02\s+79\.50\s+B\s+75\.00\s+F"
+            r"\s+yes\n"
+            r"\s+Gamma\s+Carl\s+100000003\s+02\s+77\.00\s+I\s+77\.50\s+I"
+            r"\s+yes\n"
+            r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+37\.50\s+F"
+            r"\s+yes\n"
+            r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+50\.00\s+F"
+            r"\s+yes\n"
+            r"STUDENTS BELOW 88% IN LAB: 3, RULE NOT ENFORCED, IT WOULD"
+            r" CHANGE THE LETTER OF: 1\n"
+            r"\s+" + LISTED + r"\s+Lab %\s+Letter With The Rule\s+Exception\n"
+            r"\s+Epsilon\s+Eve\s+100000005\s+02\s+79\.50\s+B\s+86\.25\s+F"
+            r"\s+yes\n"
+            r"\s+Gamma\s+Carl\s+100000003\s+02\s+77\.00\s+I\s+70\.00\s+I"
+            r"\s+yes\n"
+            r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+60\.00\s+F"
+            r"\s+yes\n"
+            r"STUDENTS WITH THE LETTER I: 1\n")
+        self.assertRegex(out, lists)
+        # The default is false.  Without the line the files and the
+        # lists are the same, and a warning above the lists names the
+        # option.
+        self.Passing(self.PASSING)
+        out = self.Course("course.yaml").stdout
+        self.assertEqual(self.Outputs(), before)
+        self.assertRegex(
+            out, r'WARNING: "enforce_passing_requirements" is not in the'
+                 r' configuration, so the default false is used: the passing'
+                 r' requirements change no letter, and the students below a'
+                 r' minimum are only listed\.  Write'
+                 r' "enforce_passing_requirements: true" to give these'
+                 r' students the letter of the requirement, or'
+                 r' "enforce_passing_requirements: false" to leave the'
+                 r' letters as they are without this warning\n' + lists)
+        self.assertEqual(out.count("WARNING"), 1)
+        # The line alone, with false, is not an error.
+        self.Passing(self.LISTED_ONLY)
+        out = self.Course("course.yaml").stdout
+        self.assertEqual(self.Outputs(), before)
+        self.assertNotIn("STUDENTS BELOW", out)
+        self.assertNotIn("WARNING", out)
+
+    def test_passing_requirements_enforced(self):
+        # With "enforce_passing_requirements: true" Eve, who is below
+        # both minimums, gets the F of the requirements in place of
+        # her B.  Nothing else changes: the totals, the columns of the
+        # results file and the letters and notes of the others.
+        self.Course("course.yaml")
+        fields, before = self.Grades()
+        self.Passing(self.PASSING + self.ENFORCED)
+        out = self.Course("course.yaml").stdout
+        columns, grades = self.Grades()
+        self.assertEqual(columns, fields)
+        self.assertEqual(self.Letters(), ["A", "F", "I", "F", "F"])
+        self.assertEqual(
+            grades[EVE]["Notes"], "HW 3 excused; lecture 75.00% below 80%:"
+            " letter F; lab 86.25% below 88%: letter F")
+        self.assertEqual((grades[EVE]["Total"], grades[EVE]["Rounded Total"],
+                          grades[EVE]["Letter Without Rounding"]),
+                         ("79.50", "80", "F"))
+        for sid in (ANN, BOB, CARL, DANA):
+            self.assertEqual(grades[sid], before[sid])
+        for name in fields:
+            if name not in ("Letter", "Letter Without Rounding", "Notes"):
+                self.assertEqual(grades[EVE][name], before[EVE][name])
+        raw, header, rows = self.Brightspace()
+        self.assertEqual([r[-2] for r in rows], ["A", "F", "I", "F", "F"])
+        self.assertEqual([r[-3] for r in rows],
+                         ["100", "56", "77", "59", "80"])
+        # The lists give the letter without the rule, and their titles
+        # count the students whose letter it changed.
+        self.assertNotIn("WARNING", out)
+        self.assertRegex(
+            out, r"STUDENTS BELOW 80% IN LECTURE: 4, THE RULE CHANGED THE"
+                 r" LETTER OF: 1\n"
+                 r"\s+" + LISTED + r"\s+Lecture %\s+Letter Without The Rule"
+                 r"\s+Exception\n"
+                 r"\s+Epsilon\s+Eve\s+100000005\s+02\s+79\.50\s+F\s+75\.00\s+B"
+                 r"\s+yes\n"
+                 r"\s+Gamma\s+Carl\s+100000003\s+02\s+77\.00\s+I\s+77\.50\s+I"
+                 r"\s+yes\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+37\.50\s+F"
+                 r"\s+yes\n"
+                 r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+50\.00\s+F"
+                 r"\s+yes\n"
+                 r"STUDENTS BELOW 88% IN LAB: 3, THE RULE CHANGED THE LETTER"
+                 r" OF: 1\n"
+                 r"\s+" + LISTED + r"\s+Lab %\s+Letter Without The Rule"
+                 r"\s+Exception\n"
+                 r"\s+Epsilon\s+Eve\s+100000005\s+02\s+79\.50\s+F\s+86\.25\s+B"
+                 r"\s+yes\n"
+                 r"\s+Gamma\s+Carl\s+100000003\s+02\s+77\.00\s+I\s+70\.00\s+I"
+                 r"\s+yes\n"
+                 r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+60\.00\s+F"
+                 r"\s+yes\n"
+                 r"STUDENTS WITH THE LETTER I: 1\n")
+        # The counts of the summary have her F, and the rounding no
+        # longer changes her letter.
+        self.assertRegex(out, r"letter grades: A 1\s+F 3\s+I 1\n")
+        self.assertIn("STUDENTS WITH A LETTER CHANGED BY THE ROUNDING: 0\n",
+                      out)
+        # In the workbook her F is a forced letter, as Carl's I: the
+        # total alone gives a B, and the letters by formula are those
+        # of the script.
+        sheets, fills, book = self.Workbook()
+        total = sheets["Total"]
+        self.assertEqual([total.get("W%d" % r) for r in range(4, 9)],
+                         [None, None, "I", None, "F"])
+        self.assertEqual((book.Value("Total", "V8"), book.Value("Total", "X8"),
+                          total["Y8"]), ("B", "F", "F"))
+        self.assertEqual((book.Value("Total", "P8"), total["Q8"]), ("F", "F"))
+        for row in range(4, 9):
+            self.assertEqual(book.Value("Total", "R%d" % row), "yes")
+            self.assertEqual(book.Value("Total", "Z%d" % row), "yes")
+        self.assertEqual((book.Value("Total", "R1"), book.Value("Total", "Z1")),
+                         (0, 0))
+        self.assertEqual(total["AA8"], grades[EVE]["Notes"])
+        # The breakdown of a student gives the percent of every part.
+        out = self.Course("-n", "-s", EVE, "-s", ANN, "course.yaml").stdout
+        self.assertIn("   passing requirement lecture: 75.00% over midterm,"
+                      " homework, minimum 80%  (below)\n"
+                      "   passing requirement lab: 86.25% over lab, minimum"
+                      " 88%  (below)\n"
+                      "   total 79.50 (without extra credit 79.50)  letter F\n",
+                      out)
+        self.assertIn("   passing requirement lecture: 100.00% over midterm,"
+                      " homework, minimum 80%\n"
+                      "   passing requirement lab: 90.00% over lab, minimum"
+                      " 88%\n"
+                      "   total 101.00 (without extra credit 96.00)  letter A\n",
+                      out)
+
+    def test_passing_requirements_and_other_letters(self):
+        # A student below the minimum of several parts gets the lowest
+        # of their letters: Eve the D of the lab, not the C of the
+        # lecture.  The notes give both.  An F stays an F.
+        self.Passing(
+            "passing_requirements:\n"
+            "  lecture: {categories: [midterm, homework], minimum: 80,"
+            " letter: C}\n"
+            "  lab: {categories: [lab], minimum: 88, letter: D}\n"
+            + self.ENFORCED)
+        self.Course("course.yaml")
+        fields, grades = self.Grades()
+        self.assertEqual(self.Letters(), ["A", "F", "I", "F", "D"])
+        self.assertEqual(
+            grades[EVE]["Notes"], "HW 3 excused; lecture 75.00% below 80%:"
+            " letter C; lab 86.25% below 88%: letter D")
+        self.assertEqual((grades[BOB]["Notes"], grades[DANA]["Notes"]),
+                         ("Missed the midterm", "Lab corrected"))
+        # A letter that is not lower than the one of the student
+        # changes nothing: Eve keeps her B and has no note.
+        self.Passing(
+            "passing_requirements:\n"
+            "  lecture: {categories: [midterm, homework], minimum: 80,"
+            " letter: B}\n" + self.ENFORCED)
+        out = self.Course("course.yaml").stdout
+        fields, grades = self.Grades()
+        self.assertEqual(self.Letters(), ["A", "F", "I", "F", "B"])
+        self.assertEqual(grades[EVE]["Notes"], "HW 3 excused")
+        self.assertRegex(
+            out, r"STUDENTS BELOW 80% IN LECTURE: 4, THE RULE CHANGED THE"
+                 r" LETTER OF: 0\n"
+                 r"\s+" + LISTED + r"\s+Lecture %\s+Letter Without The Rule"
+                 r"\s+Exception\n"
+                 r"\s+Epsilon\s+Eve\s+100000005\s+02\s+79\.50\s+B\s+75\.00\s+B"
+                 r"\s+yes\n")
+        # With "missed_letter: F" for 1 missed lab or more, Ann, Bob
+        # and Dana have the F of the missed labs.  The requirements do
+        # not change it, so these three keep their note and the title
+        # of the list of the missed labs counts them.  Eve missed no
+        # lab and has the F of the requirements.
+        def Missed(letter):
+            def Edit(text):
+                old = "    missed_min: 3\n"
+                self.assertIn(old, text)
+                return text.replace(old, "    missed_min: 1\n"
+                                         "    missed_letter: %s\n" % letter)
+            return Edit
+        self.Passing(self.PASSING + self.ENFORCED, Missed("F"))
+        out = self.Course("course.yaml").stdout
+        fields, grades = self.Grades()
+        self.assertEqual(self.Letters(), ["F", "F", "I", "F", "F"])
+        self.assertEqual(
+            [grades[s]["Notes"] for s in (ANN, BOB, DANA)],
+            ["1 Missed Labs: letter F",
+             "Missed the midterm; 3 Missed Labs: letter F",
+             "Lab corrected; 2 Missed Labs: letter F"])
+        self.assertIn("STUDENTS WITH 1 OR MORE MISSED LABS: 3, GIVEN THE"
+                      " LETTER F: 3\n", out)
+        self.assertIn("STUDENTS BELOW 80% IN LECTURE: 4, THE RULE CHANGED THE"
+                      " LETTER OF: 1\n", out)
+        # With "missed_letter: D" the three have a D for the missed
+        # labs.  Ann passes both parts and keeps it.  Bob and Dana are
+        # below a minimum and get the F, which is lower: their notes
+        # give both rules, and the list of the missed labs counts Ann
+        # alone as given the D.
+        self.Passing(self.PASSING + self.ENFORCED, Missed("D"))
+        out = self.Course("course.yaml").stdout
+        fields, grades = self.Grades()
+        self.assertEqual(self.Letters(), ["D", "F", "I", "F", "F"])
+        self.assertEqual(
+            [grades[s]["Notes"] for s in (ANN, BOB, DANA)],
+            ["1 Missed Labs: letter D",
+             "Missed the midterm; 3 Missed Labs: letter D; lecture 50.00%"
+             " below 80%: letter F; lab 60.00% below 88%: letter F",
+             "Lab corrected; 2 Missed Labs: letter D; lecture 37.50% below"
+             " 80%: letter F"])
+        self.assertIn("STUDENTS WITH 1 OR MORE MISSED LABS: 3, GIVEN THE"
+                      " LETTER D: 1\n", out)
+        self.assertRegex(
+            out, r"STUDENTS BELOW 80% IN LECTURE: 4, THE RULE CHANGED THE"
+                 r" LETTER OF: 3\n"
+                 r"\s+" + LISTED + r"\s+Lecture %\s+Letter Without The Rule"
+                 r"\s+Exception\n"
+                 r"\s+Epsilon\s+Eve\s+100000005\s+02\s+79\.50\s+F\s+75\.00\s+B"
+                 r"\s+yes\n"
+                 r"\s+Gamma\s+Carl\s+100000003\s+02\s+77\.00\s+I\s+77\.50\s+I"
+                 r"\s+yes\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+37\.50\s+D"
+                 r"\s+yes\n"
+                 r"\s+Beta\s+Bob\s+100000002\s+01\s+55\.71\s+F\s+50\.00\s+D"
+                 r"\s+yes\n"
+                 r"STUDENTS BELOW 88% IN LAB: 3, THE RULE CHANGED THE LETTER"
+                 r" OF: 2\n")
+        # Not enforced, the same configuration leaves the D of the
+        # missed labs to all three.
+        self.Passing(self.PASSING + self.LISTED_ONLY, Missed("D"))
+        out = self.Course("course.yaml").stdout
+        self.assertEqual(self.Letters(), ["D", "D", "I", "D", "B"])
+        self.assertIn("STUDENTS WITH 1 OR MORE MISSED LABS: 3, GIVEN THE"
+                      " LETTER D: 3\n", out)
+        self.assertIn("STUDENTS BELOW 80% IN LECTURE: 4, RULE NOT ENFORCED, IT"
+                      " WOULD CHANGE THE LETTER OF: 3\n", out)
+
+    def test_percent_of_a_part(self):
+        # Carl without his I: a total of 77 and a C.
+        def NoIncomplete(text):
+            old = ('  - student: 100000003\n'
+                   '    note: "Incomplete"\n'
+                   '    letter: I\n')
+            self.assertIn(old, text)
+            return text.replace(old, "")
+        def Lecture(settings):
+            self.Passing("passing_requirements:\n"
+                         "  lecture:\n"
+                         "    categories: [midterm, homework]\n"
+                         + settings + "    letter: F\n" + self.ENFORCED,
+                         NoIncomplete)
+            return self.Course("-s", CARL, "course.yaml").stdout
+        # His lecture is (30*75 + 30*80)/60 = 77.5%, below 80%.
+        out = Lecture("    minimum: 80\n")
+        fields, grades = self.Grades()
+        self.assertEqual(self.Letters(), ["A", "F", "F", "F", "F"])
+        self.assertEqual(grades[CARL]["Notes"],
+                         "lecture 77.50% below 80%: letter F")
+        self.assertIn("   passing requirement lecture: 77.50% over midterm,"
+                      " homework, minimum 80%  (below)\n", out)
+        # With the extra credit, of weight 5 and score 50 for him, it
+        # is (30*75 + 30*80 + 5*50)/60 = 81.67%: he keeps his C.  Eve
+        # has no extra credit and stays below.
+        out = Lecture("    extra_credit: [bonus]\n    minimum: 80\n")
+        fields, grades = self.Grades()
+        self.assertEqual(self.Letters(), ["A", "F", "C", "F", "F"])
+        self.assertEqual(grades[CARL]["Notes"], "")
+        self.assertIn("   passing requirement lecture: 81.67% over midterm,"
+                      " homework with the extra credit of bonus, minimum"
+                      " 80%\n", out)
+        self.assertRegex(out, r"STUDENTS BELOW 80% IN LECTURE: 3, THE RULE"
+                              r" CHANGED THE LETTER OF: 1\n")
+        # The percent is not rounded for the comparison: 81.6667 is
+        # below 81.67, and is written with the decimals that show it.
+        out = Lecture("    extra_credit: bonus\n    minimum: 81.67\n")
+        fields, grades = self.Grades()
+        self.assertEqual(grades[CARL]["Letter"], "F")
+        self.assertEqual(grades[CARL]["Notes"],
+                         "lecture 81.6667% below 81.67%: letter F")
+        self.assertRegex(
+            out, r"STUDENTS BELOW 81\.67% IN LECTURE: 4, THE RULE CHANGED THE"
+                 r" LETTER OF: 2\n"
+                 r"\s+" + LISTED + r"\s+Lecture %\s+Letter Without The Rule"
+                 r"\s+Exception\n"
+                 r"\s+Epsilon\s+Eve\s+100000005\s+02\s+79\.50\s+F\s+75\.00\s+B"
+                 r"\s+yes\n"
+                 r"\s+Gamma\s+Carl\s+100000003\s+02\s+77\.00\s+F\s+81\.6667\s+C"
+                 r"\s+no\n")
+        # A percent that is the minimum passes.  Bob's lab is 60%,
+        # and the midterm of Eve is 50%.  The part of the midterm has
+        # no percent for Bob, for whom the midterm is excluded: he is
+        # not listed with his 25%, and Dana is with her 0.
+        self.Passing("passing_requirements:\n"
+                     "  exam: {categories: midterm, minimum: 50, letter: F}\n"
+                     "  lab: {categories: [lab], minimum: 60, letter: F}\n"
+                     + self.ENFORCED)
+        out = self.Course("-s", BOB, "-s", EVE, "course.yaml").stdout
+        self.assertEqual(self.Letters(), ["A", "F", "I", "F", "B"])
+        self.assertRegex(
+            out, r"STUDENTS BELOW 50% IN EXAM: 1, THE RULE CHANGED THE LETTER"
+                 r" OF: 0\n"
+                 r"\s+" + LISTED + r"\s+Exam %\s+Letter Without The Rule"
+                 r"\s+Exception\n"
+                 r"\s+Delta\s+Dana\s+100000004\s+02\s+59\.30\s+F\s+0\.00\s+F"
+                 r"\s+yes\n"
+                 r"STUDENTS BELOW 60% IN LAB: 0, THE RULE CHANGED THE LETTER"
+                 r" OF: 0\n"
+                 r"STUDENTS WITH THE LETTER I: 1\n")
+        self.assertEqual(out.count("passing requirement exam"), 1)
+        self.assertIn("   passing requirement exam: 50.00% over midterm,"
+                      " minimum 50%\n", out)
+        self.assertIn("   passing requirement lab: 60.00% over lab, minimum"
+                      " 60%\n", out)
+        # So does a percent that is the minimum but for the last
+        # decimals of the arithmetic.  With these weights the lecture
+        # of Eve is (33.3*50 + 33.3*100)/66.6, which is 75 and which
+        # the computer gives as 74.99999999999999.  She keeps the C of
+        # her total, and only Bob and Dana are below 75%.
+        def Weights(text):
+            return text + ('  - student: 100000005\n'
+                           '    note: "Other weights"\n'
+                           '    redistribute: {midterm: 33.3, homework: 33.3,'
+                           ' lab: 33.4}\n')
+        self.Passing("passing_requirements:\n"
+                     "  lecture: {categories: [midterm, homework], minimum: 75,"
+                     " letter: F}\n" + self.ENFORCED, Weights)
+        out = self.Course("-s", EVE, "course.yaml").stdout
+        fields, grades = self.Grades()
+        self.assertEqual((grades[EVE]["weight midterm"],
+                          grades[EVE]["weight homework"],
+                          grades[EVE]["Total"], grades[EVE]["Letter"]),
+                         ("33.3", "33.3", "78.76", "C"))
+        self.assertEqual(grades[EVE]["Notes"], "HW 3 excused; Other weights")
+        self.assertRegex(
+            out, r"STUDENTS BELOW 75% IN LECTURE: 2, THE RULE CHANGED THE"
+                 r" LETTER OF: 0\n"
+                 r"\s+" + LISTED + r"\s+Lecture %\s+Letter Without The Rule"
+                 r"\s+Exception\n"
+                 r"\s+Delta\s+Dana\s+")
+        self.assertIn("   passing requirement lecture: 75.00% over midterm,"
+                      " homework, minimum 75%\n", out)
+
+    def test_bad_passing_requirements_are_rejected(self):
+        def Rejected(lines, message, edit=None):
+            self.Passing(lines, edit)
+            self.Stops("course.yaml", message)
+        lecture = "  lecture: {categories: [midterm, homework]%s}\n"
+        good = ", minimum: 80, letter: F"
+        # The parts are named, each with its settings.
+        Rejected("passing_requirements: 45\n",
+                 "'passing_requirements' must name the parts of the course")
+        Rejected("passing_requirements:\n  lab: 45\n",
+                 "The passing requirement 'lab' needs 'categories', 'minimum'"
+                 " and 'letter'")
+        Rejected("passing_requirements:\n" + lecture % (good + ", minimun: 8"),
+                 "Unknown key 'minimun' in the passing requirement 'lecture'")
+        # A part has regular categories of the course, and a category
+        # counts for one part.
+        Rejected("passing_requirements:\n  lab: {minimum: 80, letter: F}\n",
+                 "The passing requirement 'lab' needs 'categories', the"
+                 " regular categories of the part")
+        Rejected("passing_requirements:\n"
+                 "  lab: {categories: [labs], minimum: 80, letter: F}\n",
+                 "The passing requirement 'lab' has 'labs' in 'categories',"
+                 " which is not a regular category")
+        Rejected("passing_requirements:\n"
+                 "  lab: {categories: [lab, bonus], minimum: 80, letter: F}\n",
+                 "The passing requirement 'lab' has 'bonus' in 'categories',"
+                 " which is not a regular category")
+        Rejected("passing_requirements:\n" + lecture % good
+                 + "  lab: {categories: [lab, homework], minimum: 80,"
+                   " letter: F}\n",
+                 "The passing requirement 'lab' has 'homework', which counts"
+                 " for 'lecture' already")
+        # The extra credit of a part is an extra-credit category.
+        Rejected("passing_requirements:\n"
+                 + lecture % (good + ", extra_credit: [lab]"),
+                 "The passing requirement 'lecture' has 'lab' in"
+                 " 'extra_credit', which is not an extra-credit category")
+        # The minimum is a percent above 0.
+        for minimum, shown in (("", "None"), (", minimum: 0", "0"),
+                               (", minimum: 101", "101"),
+                               (", minimum: high", "'high'"),
+                               (", minimum: true", "True")):
+            Rejected("passing_requirements:\n"
+                     + lecture % (minimum + ", letter: F"),
+                     "The passing requirement 'lecture' needs 'minimum', the"
+                     " percent to pass the part, a number above 0 and up to"
+                     " 100, not " + shown)
+        # The letter is one of the scale.
+        for letter, shown in (("", ""), (", letter: E", "E"),
+                              (", letter: I", "I")):
+            Rejected("passing_requirements:\n"
+                     + lecture % (", minimum: 80" + letter),
+                     "The passing requirement 'lecture' needs 'letter', a"
+                     " letter of 'letter_grades' (A, B, C, D, F), not '%s'"
+                     % shown)
+        def NoScale(text):
+            old = "letter_grades: {A: 90, B: 80, C: 70, D: 60, F: 0}\n"
+            self.assertIn(old, text)
+            return text.replace(old, "")
+        Rejected("passing_requirements:\n" + lecture % good,
+                 "'passing_requirements' give a letter, which needs"
+                 " 'letter_grades'", NoScale)
+        # The switch is true or false, and true needs requirements.
+        Rejected(self.PASSING + "enforce_passing_requirements: maybe\n",
+                 "'enforce_passing_requirements' must be true or false, not"
+                 " 'maybe'")
+        Rejected(self.PASSING + "enforce_passing_requirements: 1\n",
+                 "'enforce_passing_requirements' must be true or false, not 1")
+        Rejected(self.ENFORCED,
+                 "'enforce_passing_requirements' is true, but the"
+                 " configuration has no 'passing_requirements' to enforce")
+
     def test_lists_of_students(self):
         # Every list of students starts with a row naming its columns:
         # the last name, the first name, the id and the section come
