@@ -62,14 +62,12 @@ scatter: [[homework, final], [clickers, final], [midterm1, final]]
 #   Letter Text Grade                               A, A-, B+, ...
 # The cell of a category excluded for a student is empty.  "Total" is
 # the rounded total when the total is rounded.  A total above 100
-# (extra credit) is capped at 100 ONLY for this Brightspace export
-# when brightspace_cap_total: true. The main CSV and Excel retain
-# the full total. Set the option to false for an uncapped export.
+# (extra credit) is always capped at 100 ONLY in this Brightspace
+# export. The main CSV and Excel retain the full total.
 # The printout lists the students concerned.  An item with the same
 # name in Brightspace receives the grades, and the import can create
 # the others.  Leave the line out for no such file.
 brightspace: phy122-2026-grades-brightspace.csv
-brightspace_cap_total: true
 
 # "dropped_scores" names the files with the scores that were dropped
 # as the lowest of a category ("drop_lowest"), to be checked against

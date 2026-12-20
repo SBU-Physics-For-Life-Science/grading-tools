@@ -808,7 +808,7 @@ if not isinstance(config, dict) or "categories" not in config:
 CheckKeys(config, ("roster", "roster_columns", "section_column", "categories",
                    "aliases", "exceptions", "not_assigned", "output", "plots",
                    "plot_prefix", "plot_categories", "scatter", "brightspace",
-                   "brightspace_cap_total", "dropped_scores", "excel", "near_bound",
+                   "dropped_scores", "excel", "near_bound",
                    "letter_grades", "allowed_extra_letters", "round_digits",
                    "round_significant", "passing_requirements"), "configuration")
 if not isinstance(config["categories"], dict) or not config["categories"]:
@@ -1663,15 +1663,12 @@ if letters and nearBound > 0:
 def Cents(value):
     # A total as it is written, with two decimals.
     return float("%.2f" % value)
-capBrightspace = config.get("brightspace_cap_total", False)
-if type(capBrightspace) is not bool:
-    raise RuntimeError("brightspace_cap_total must be true or false")
 if brightspace:
     totalMax = 100
     capped = [r for r in results if
               (r["rounded"] if rounding else Cents(r["total"])) > totalMax]
-    print("STUDENTS WITH A TOTAL ABOVE %g (%s FOR BRIGHTSPACE): %d"
-          % (totalMax, "CAPPED AT 100" if capBrightspace else "WRITTEN UNCAPPED", len(capped)))
+    print("STUDENTS WITH A TOTAL ABOVE %g (CAPPED AT %g FOR BRIGHTSPACE): %d"
+          % (totalMax, totalMax, len(capped)))
     capped.sort(key=lambda r: -r["total"])
     PrintTable(LIST_COLUMNS, [ListCells(r) for r in capped], right=[4])
 
@@ -1798,9 +1795,9 @@ if output:
 # category that is excluded for the student is left empty, so that the
 # import leaves that grade alone.  The minus of a letter is written as
 # a hyphen ("A-"), to keep what is imported in plain characters.  A
-# total above the maximum of its item is preserved unless the optional
-# brightspace_cap_total setting requests a cap; these students are listed.  When the total is rounded this
-# file has the rounded total, which is the one of the letter.
+# total above the maximum of its item is capped at 100 in the
+# Brightspace export only; these students are listed. When the total
+# is rounded this file has the rounded total, subject to the cap.
 if brightspace:
     def Number(value):
         # At most two decimals: 8, 97.1, 88.83.
@@ -1827,7 +1824,7 @@ if brightspace:
             row = [s["LASTNAME"], s["FIRSTNAME"], s["SID"]]
             row += [Grade(r, c) for c in categories]
             written = r["rounded"] if rounding else Cents(r["total"])
-            row += [Number(min(written, totalMax) if capBrightspace else written),
+            row += [Number(min(written, totalMax)),
                     r["letter"].replace("\u2212", "-"), "#"]
             writer.writerow(row)
     print("Brightspace file written to", Path(brightspace))
